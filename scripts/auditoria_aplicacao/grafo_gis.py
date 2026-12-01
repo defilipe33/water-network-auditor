@@ -31,6 +31,7 @@ class Uniao:
         self.pais = {}
         self.tamanhos = {}
         self.unioes = [] if registrar else None
+        self.unioes_redundantes = [] if registrar else None
 
     def raiz(self, porta):
         if porta not in self.pais:
@@ -45,6 +46,8 @@ class Uniao:
         portas = (a, b)
         a, b = self.raiz(a), self.raiz(b)
         if a == b:
+            if self.unioes_redundantes is not None and portas[0]!=portas[1]:
+                self.unioes_redundantes.append((*portas,motivo,referencia))
             return
         if self.unioes is not None:
             self.unioes.append((*portas, motivo, referencia))
@@ -282,6 +285,7 @@ def construir(tubos, junctions=(), *, tolerancia=.20, estrategia='COMBINAR',
     resultado = concluir(tubos, linhas, topologia, candidatos, conexoes, origens, limite_mm, cancelar)
     if registrar_unioes:
         resultado['unioes'] = topologia.unioes
+        resultado['unioes_redundantes'] = topologia.unioes_redundantes
     from .prioridade_cruzamentos import classificar
     for r in resultado['diagnosticos']:
         if r['tipo'] == 'CRUZAMENTO':

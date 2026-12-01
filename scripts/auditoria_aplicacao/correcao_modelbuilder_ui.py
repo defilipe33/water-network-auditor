@@ -175,6 +175,8 @@ class CorrecaoTopologica(QDialog):
                 for u,nota in h.get('notas_ligacoes',{}).items():
                     textos.append(f"• {nomes.get(u) or u[:12]} · {nota}")
                 if h.get('nota'):textos.append(h['nota'])
+                if ps:=h.get('excecao_agrupamento'):
+                    textos.append('Exceção de agrupamento · '+' ↔ '.join(f'{u[:12]} @ {f:g}' for u,f in ps))
                 if nova:=h.get('nova_hipotese'):
                     textos.append('Hipótese derivada · revisão '+nova['rev'][:12])
         self.detalhe.setPlainText('\n'.join(textos))

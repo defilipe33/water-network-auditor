@@ -251,7 +251,7 @@ def salvar_resolucao_modelbuilder(caminho,projeto,hipotese,dados,plano,uid,esper
         for u,rev in plano['revisoes'].items():
             atual=con.execute("SELECT rev FROM TG_REVISOES WHERE uuid=? AND tipo='CONEXAO' ORDER BY rowid DESC LIMIT 1",
                               (u,)).fetchone()
-            if atual!=(rev,):
+            if (atual[0] if atual else None)!=rev:
                 raise ValueError('Uma ligação foi revisada por outra sessão. Reabra a prévia.')
         vinculos=dict(hip['vinculos'])
         for u,op in plano['operacoes'].items():
@@ -275,6 +275,8 @@ def salvar_resolucao_modelbuilder(caminho,projeto,hipotese,dados,plano,uid,esper
                    decisoes=plano['escolhas'],consolidada_em=plano['consolidada_em'],
                    notas_ligacoes=plano.get('notas',{}),hipotese_origem=hip['hipotese_origem'],
                    nova_hipotese={'uuid':hip_uid,'rev':hip_rev})
+        if plano.get('separacao'):
+            dados['excecao_agrupamento']=plano['separacao']
         validar(dados,projeto)
         con.executemany('INSERT INTO TG_REVISOES VALUES(?,?,?,?,?,?)',[
             (hip_rev,hip_uid,'HIPOTESE',None,data,_json(hip)),

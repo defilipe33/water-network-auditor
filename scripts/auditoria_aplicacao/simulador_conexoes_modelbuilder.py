@@ -49,16 +49,25 @@ def cadeia(unioes,pipe):
     return list(reversed(passos))
 
 
-def _elegivel(x):
+def motivos_protecao(x):
     r=x['registro']
-    return (r.get('decisao')=='CONFIRMADA' and r.get('habilitado',True)
-            and not x['referencia_incompativel'] and r['rev']==x['ultima_revisao']
-            and x['situacao'] in ('APLICADA','FORA_DA_HIPOTESE'))
+    motivos=[]
+    if x['referencia_incompativel']:motivos.append('Referência geométrica alterada')
+    if r['rev']!=x['ultima_revisao']:motivos.append('Revisão divergente' if x['ultima_revisao'] else 'Revisão vigente indisponível')
+    if not r.get('habilitado',True) or x.get('indisponivel'):
+        motivos.append('Relação desabilitada ou indisponível')
+    if r.get('decisao')=='SEPARADA':
+        motivos.append('Separação registrada')
+    elif r.get('decisao')!='CONFIRMADA':
+        motivos.append('Veredito incompatível com inclusão automática')
+    if not motivos and x['situacao'] not in ('APLICADA','FORA_DA_HIPOTESE'):
+        motivos.append('Relação sem aplicação na fotografia')
+    return motivos
 
 
-def _especificacao(nome,escolhas,*,consolidar=None,edicoes=None,parametros=None,separacao=None):
+def _especificacao(nome,escolhas,*,consolidar=None,edicoes=None,parametros=None,separacao=None,local=False):
     return dict(nome=nome,escolhas=escolhas,consolidar=consolidar,edicoes=edicoes or {},parametros=parametros,
-                separacao=separacao)
+                separacao=separacao,local=local)
 
 
 def _reposicionamentos(foto,analise,ligacoes):
@@ -154,7 +163,7 @@ def _mudancas(antes,depois,cancelar):
     comp_a,orig_a=_componentes(antes)
     comp_b,orig_b=_componentes(depois)
     para_a,para_b=defaultdict(set),defaultdict(set)
-    perdas,ganhos=set(),set()
+    perdas,ganhos,sem_origem=set(),set(),set()
     origens_perdidas,origens_ganhas=Counter(),Counter()
     tubos={t['uid']:t for t in antes['tubos']}
     for u in comp_a.keys() & comp_b.keys():
@@ -165,13 +174,14 @@ def _mudancas(antes,depois,cancelar):
         if ausentes:=orig_a[x]-orig_b[y]:
             perdas.add(u)
             origens_perdidas.update(ausentes)
+            if not orig_b[y]:sem_origem.add(u)
         if adicionais:=orig_b[y]-orig_a[x]:
             ganhos.add(u)
             origens_ganhas.update(adicionais)
     return dict(partes=partes,pipes=len({tubos.get(u,{}).get('feicao') or u for u in partes}),
                 segmentos_criados=len(criadas),segmentos_removidos=len(removidas),
                 separados=sum(len(v)>1 for v in para_a.values()),unidos=sum(len(v)>1 for v in para_b.values()),
-                perdeu_origens=sorted(perdas),ganhou_origens=sorted(ganhos),
+                perdeu_origens=sorted(perdas),ganhou_origens=sorted(ganhos),perdeu_todas_origens=sorted(sem_origem),
                 origens_perdidas=dict(origens_perdidas),origens_ganhas=dict(origens_ganhas),perda_m=sum(
                     tubos[u]['comprimento_m'] for u in perdas),origens_alteradas=sorted(
                     set(antes['origens_validas'])^set(depois['origens_validas'])))
@@ -184,7 +194,7 @@ def referencia(foto,tolerancia,cancelar,*,correcoes=None,segmentar=False):
 def avaliar(foto,depois,analise,pipe,plano,conjuntos,base,tolerancia,cancelar=None,*,segmentar=False,correcoes=None):
     problemas=_problemas(depois,tolerancia,cancelar,correcoes=correcoes,segmentar=segmentar)
     criticas={k:r for k,r in problemas.items() if r['gravidade']=='CRITICA'}
-    novas=[r for k,r in criticas.items() if k not in base]
+    novas=[r for k,r in criticas.items() if k not in base or base[k]['gravidade']!='CRITICA']
     avisos=[r for k,r in problemas.items() if k not in base and r['gravidade']=='AVISO']
     no_trecho=[r for r in criticas.values() if r.get('parte')==pipe['parte']]
     medidas=_mudancas(foto,depois,cancelar)
@@ -230,8 +240,39 @@ def _diagnosticos(foto,testemunho,analise):
                              parametros=dict(parametros,tolerancia=0.))
 
 
+def _localizadas(analise,passos,todas,edicoes,revisadas):
+    base={x['registro']['uuid']:resolver.PRESERVAR for x in analise['ligacoes']}
+    if edicoes or revisadas:
+        escolhas=dict(base,**dict.fromkeys(edicoes,resolver.MANTER))
+        escolhas.update(revisadas)
+        yield _especificacao('Testar as revisões explícitas do editor',escolhas,edicoes=edicoes)
+    grupos=defaultdict(set)
+    pares={}
+    for a,b,tipo,ref in (*passos,*todas):
+        if tipo in ('INFERENCIA_EXTREMIDADES','EXTREMIDADES_COINCIDENTES'):
+            pares.setdefault(tuple(sorted((a,b))),None)
+        elif tipo=='JUNCTION_CADASTRADA':
+            grupos[ref].update(p for p in (a,b) if p[0]!='J')
+    for portas in grupos.values():
+        for par in combinations(sorted(portas),2):
+            pares.setdefault(par,None)
+            if len(pares)>=12:break
+        if len(pares)>=12:break
+    ajustes={x['registro']['uuid']:x['letra'] for x in analise['ligacoes']
+             if not motivos_protecao(x) and x['participa']}
+    explicitas=list(dict.fromkeys(ref for *_,ref in (*passos,*todas) if ref in ajustes))[:4]
+    for i,par in enumerate(pares,1):
+        if i>12:break
+        yield _especificacao(f'Exceção local de agrupamento {i}',base,separacao=par,local=True)
+        for u in explicitas[:2]:
+            yield _especificacao(f'Exceção local {i} com {ajustes[u]} fora da hipótese',
+                                 dict(base,**{u:resolver.EXCLUIR}),separacao=par,local=True)
+    for u in explicitas:
+        yield _especificacao(f'Revisar união explícita · deixar {ajustes[u]} fora',dict(base,**{u:resolver.EXCLUIR}))
+
+
 def buscar(foto,analise,pipe,conjuntos,executar,*,limite=40,segundos=45,tolerancia=.001,
-           cancelar=None,etapa=lambda *_:None,correcoes=None,segmentar=False):
+           cancelar=None,etapa=lambda *_:None,correcoes=None,segmentar=False,investigar=False,edicoes=None,revisadas=None):
     """O executor recebe parâmetros, participantes, cancelamento e sinal para rastrear uniões."""
     if limite<1 or not isfinite(segundos) or segundos<=0:
         raise ValueError('Informe limites positivos para o simulador.')
@@ -241,6 +282,8 @@ def buscar(foto,analise,pipe,conjuntos,executar,*,limite=40,segundos=45,toleranc
     linhas=[]
     assinaturas=set()
     testemunho=[]
+    unioes_no=[]
+    ancoras={}
     reproduziu=False
     def parar():
         nonlocal motivo
@@ -250,15 +293,20 @@ def buscar(foto,analise,pipe,conjuntos,executar,*,limite=40,segundos=45,toleranc
             motivo='limite de tempo'
         return motivo is not None
 
-    ligacoes=sorted((x for x in analise['ligacoes'] if _elegivel(x)),
+    protegidas=[dict(uuid=x['registro']['uuid'],letra=x['letra'],motivos=m,situacao=x['situacao'],
+                     participa=x['participa'],detalhes=x['motivos']) for x in analise['ligacoes']
+                if (m:=motivos_protecao(x))]
+    bloqueadas={r['uuid'] for r in protegidas}
+    ligacoes=sorted((x for x in analise['ligacoes'] if x['registro']['uuid'] not in bloqueadas),
                     key=lambda x:(x['registro'].get('acompanhamento')!='VERIFICADO',x['letra']))
 
     def testar(especificacoes):
-        nonlocal n,motivo,reproduziu,testemunho
+        nonlocal n,motivo,reproduziu,testemunho,unioes_no,ancoras
         for alt in especificacoes:
             verificar_cancelamento(parar)
             try:
-                plano=resolver.planejar(foto,analise,alt['escolhas'],edicoes=alt['edicoes'],consolidar=alt['consolidar'])
+                plano=resolver.planejar(foto,analise,alt['escolhas'],edicoes=alt['edicoes'],consolidar=alt['consolidar'],
+                                        separacao=alt['separacao'] if alt['local'] else None)
             except ValueError as erro:
                 linhas.append(dict(alt,situacao=INDETERMINADA,mensagem=str(erro)))
                 continue
@@ -275,7 +323,7 @@ def buscar(foto,analise,pipe,conjuntos,executar,*,limite=40,segundos=45,toleranc
             etapa(min(99,100*n//limite),f'Simulação {n} de até {limite} · {alt["nome"]}')
             try:
                 participantes=plano['participantes']
-                if portas:=alt['separacao']:
+                if diagnostico and (portas:=alt['separacao']):
                     uid=digest(['ensaio-separacao',portas])
                     participantes=[*participantes,dict(uuid=uid,rev=uid,tipo='CONEXAO',portas=portas,
                         situacao='HIPOTETICA',decisao='SEPARADA',categoria_candidata='EXTREMIDADES_PROXIMAS')]
@@ -290,6 +338,10 @@ def buscar(foto,analise,pipe,conjuntos,executar,*,limite=40,segundos=45,toleranc
                         motivo='fotografia não reproduzida'
                         break
                     testemunho=cadeia(depois.get('unioes',()),pipe)
+                    portas_no={tuple(p) for no in analise['nos'].values() for p in no['portas']}
+                    unioes_no=[e for e in (*depois.get('unioes',()),*depois.get('unioes_redundantes',()))
+                               if e[0] in portas_no and e[1] in portas_no]
+                    ancoras={u:xy for u,xy in depois.get('ancoras_uniao',{}).items() if ('J',u) in portas_no}
                 efeito=avaliar(foto,depois,analise,pipe,plano,conjuntos,problemas,tolerancia,parar,segmentar=segmentar,
                               correcoes=correcoes if not plano['operacoes'] and not diagnostico else None)
             except Cancelado:
@@ -311,15 +363,36 @@ def buscar(foto,analise,pipe,conjuntos,executar,*,limite=40,segundos=45,toleranc
 
     try:
         problemas=referencia(foto,tolerancia,parar,correcoes=correcoes,segmentar=segmentar)
-        testar(_alternativas(foto,analise,ligacoes))
-        if not motivo and not any(r['situacao']==VALIDA for r in linhas):
+        if investigar:
+            testar([_especificacao('Manter configuração atual',
+                {x['registro']['uuid']:resolver.PRESERVAR for x in analise['ligacoes']})])
+            if not motivo:testar(_localizadas(analise,testemunho,unioes_no,edicoes or {},revisadas or {}))
+        else:
+            testar(_alternativas(foto,analise,ligacoes))
+        if not motivo and not any(aplicavel(r) for r in linhas) and not investigar:
             testar(_diagnosticos(foto,testemunho,analise))
     except Cancelado:
         motivo=motivo or 'cancelamento'
     ordem={VALIDA:0,INCONSISTENTE:1,INDETERMINADA:2,INTERROMPIDA:3}
     linhas.sort(key=lambda r:(ordem[r['situacao']],r.get('criterio',()),r['nome']))
-    return dict(alternativas=linhas,simulacoes=n,motivo=motivo,cadeia=testemunho,reproduziu=reproduziu,
-                limitada=len(ligacoes)>5,protegidas=len(analise['ligacoes'])-len(ligacoes))
+    cadeia_ids={ref for _,_,_,ref in testemunho}
+    no_ids={ref for _,_,_,ref in unioes_no}
+    for r in protegidas:
+        r.update(cadeia=r['uuid'] in cadeia_ids,mesmo_no=r['uuid'] in no_ids)
+    concluida=sum('medidas' in r for r in linhas)
+    return dict(alternativas=linhas,simulacoes=n,concluidas=concluida,motivo=motivo,cadeia=testemunho,
+                unioes_no=unioes_no,ancoras=ancoras,reproduziu=reproduziu,investigacao=investigar,
+                limitada=len(ligacoes)>5 or investigar,protegidas=len(protegidas),protecao=protegidas,elegiveis=len(ligacoes),
+                exaustiva=not investigar and not motivo and reproduziu and len(ligacoes)<=5
+                    and not any(r['situacao']==INDETERMINADA and not r.get('diagnostico') for r in linhas))
+
+
+def aplicavel(r):
+    return passivel_de_revisao(r) and not r['medidas']['perdeu_todas_origens']
+
+
+def passivel_de_revisao(r):
+    return r['situacao']==VALIDA and bool(r.get('operacoes')) and not r.get('diagnostico')
 
 
 def justificar(efeito,diagnostico=False):
@@ -334,6 +407,8 @@ def justificar(efeito,diagnostico=False):
         resultado='Há referência sem aplicação ou parte ausente. Confira as relações e a execução.'
     verif=len(efeito['verificadas'])
     alteradas=len(m['perdeu_origens'])
+    if m['perdeu_todas_origens']:
+        resultado+=f" {len(m['perdeu_todas_origens'])} parte(s) perderiam acesso a todas as origens cadastradas."
     return (f"{resultado} {verif} relação(ões) verificada(s) alterada(s). "
             f"{alteradas} parte(s) perderiam acesso a pelo menos uma origem. "
             f"{m['separados']} separação(ões) e {m['unidos']} união(ões) de componentes.")

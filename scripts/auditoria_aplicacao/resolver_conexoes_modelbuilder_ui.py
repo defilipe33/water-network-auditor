@@ -43,6 +43,7 @@ class ResolverConexoes(QDialog):
         self.edicoes={}
         self.notas={}
         self.escolhas={}
+        self.separacao=None
         self.plano=None
         self._solucoes=None
         self._token=0
@@ -95,14 +96,23 @@ class ResolverConexoes(QDialog):
             self.tabela.setCellWidget(i,7,c)
             self.escolhas[u]=c
         self.rapida.currentIndexChanged.connect(self._aplicar_rapida)
+        self.decisoes_iniciais={u:c.currentData() for u,c in self.escolhas.items()}
         self.tabela.cellClicked.connect(lambda i,_:self._acao(lambda:self._mostrar_ligacao(self.ligacoes[i])))
         faixa=QHBoxLayout()
         v.addLayout(faixa)
         botao(faixa,'Encontrar soluções…',lambda:self._acao(self.encontrar_solucoes))
         botao(faixa,'Mostrar todas no mapa',lambda:self._acao(self.destacar))
         botao(faixa,'Histórico da ligação…',lambda:self._acao(self.historico))
+        botao(faixa,'Revisão vigente…',lambda:self._acao(self.revisar_vigente))
         botao(faixa,'Revisar referência ou posição no mapa…',lambda:self._acao(self.editar_mapa))
         botao(faixa,'Observação da ligação…',lambda:self._acao(self.anotar))
+        self.excecao=aviso()
+        self.excecao.hide()
+        faixa=QHBoxLayout()
+        v.addLayout(faixa)
+        faixa.addWidget(self.excecao,1)
+        self.retirar_excecao_b=botao(faixa,'Retirar exceção local',self.retirar_excecao)
+        self.retirar_excecao_b.hide()
         self.texto=QPlainTextEdit()
         self.texto.setReadOnly(True)
         v.addWidget(self.texto,1)
@@ -166,6 +176,40 @@ class ResolverConexoes(QDialog):
         i=self.tabela.currentRow()
         if i<0:raise ValueError('Selecione a ligação na tabela.')
         return self.ligacoes[i]
+
+    def abrir_ligacao(self,uid):
+        for i,x in enumerate(self.ligacoes):
+            if x['registro']['uuid']==uid:
+                self.tabela.selectRow(i)
+                self._mostrar_ligacao(x)
+                self.raise_()
+                return
+        raise ValueError('A união aponta para outra operação da fotografia. Confira as referências na conectividade.')
+
+    def revisar_vigente(self):
+        uid=self._ligacao()['registro']['uuid']
+        central=self.pagina.central
+        if not central.abrir_conectividade():return
+        topo=central.conectividade_gis
+        topo.atualizar_complementos()
+        r=topo.registros.get(uid)
+        if r is None:
+            raise ValueError('A revisão vigente não está disponível. Consulte o histórico da ligação.')
+        topo._editar_relacao(r)
+
+    def retirar_excecao(self):
+        self.separacao=None
+        self.excecao.hide()
+        self.retirar_excecao_b.hide()
+        self._invalidar()
+
+    def _mostrar_excecao(self):
+        if self.separacao:
+            ts=self.analise['tubos']
+            texto=' ↔ '.join(f"{nome(ts.get(u,{'uid':u}))} @ {p:g}" for u,p in self.separacao)
+            self.excecao.setText('Exceção de agrupamento na hipótese · '+texto)
+        self.excecao.setVisible(bool(self.separacao))
+        self.retirar_excecao_b.setVisible(bool(self.separacao))
 
     def _mostrar_ligacao(self,x):
         r=x['registro']
@@ -259,7 +303,8 @@ class ResolverConexoes(QDialog):
         if self.rapida.currentData()=='PENDENTE':
             raise ValueError('Registre a pendência sem alterar as relações.')
         plano=motor.planejar(self.foto,self.analise,{u:c.currentData() for u,c in self.escolhas.items()},
-            edicoes=self.edicoes,notas=self.notas,consolidar=self.principal.currentData() if self.principal.isEnabled() else None)
+            edicoes=self.edicoes,notas=self.notas,separacao=self.separacao,
+            consolidar=self.principal.currentData() if self.principal.isEnabled() else None)
         carregar,executar_gis=self._contexto_simulacao()
         conjuntos=tuple(self.assistente.conjuntos.values())
         tolerancia,segmentar,correcoes=self._parametros_validacao()
@@ -331,6 +376,7 @@ class ResolverConexoes(QDialog):
                 'Substituir as posições em edição pelas posições desta proposta?',QMessageBox.Yes|QMessageBox.No)
             if resposta!=QMessageBox.Yes:return False
         self.edicoes=dict(proposta['edicoes'])
+        self.separacao=proposta['separacao'] if proposta.get('local') else None
         principal=proposta['consolidar']
         self.rapida.setCurrentIndex(self.rapida.findData('CONSOLIDAR' if principal else None))
         if principal:self.principal.setCurrentIndex(self.principal.findData(principal))
@@ -338,6 +384,7 @@ class ResolverConexoes(QDialog):
         for u,decisao in proposta['escolhas'].items():
             self.escolhas[u].setCurrentIndex(self.escolhas[u].findData(decisao))
         self._invalidar()
+        self._mostrar_excecao()
         self.status.setText('Proposta carregada. Revise as decisões e calcule a prévia antes de salvar.')
         self.raise_()
         return True
@@ -359,6 +406,8 @@ class ResolverConexoes(QDialog):
             f"Tubulações com alteração: {', '.join(nome(partes.get(u,{'uid':u})) for u in previsao['afetadas']) or 'nenhuma'}",
             f"Equipamentos para conferir: {', '.join(nome(e) for e in previsao['equipamentos']) or 'nenhum identificado'}",
             f"Selection Sets para conferir: {', '.join(previsao['conjuntos']) or 'nenhum identificado'}"])
+        if plano.get('separacao'):
+            texto.append(self.excecao.text())
         self.texto.setPlainText('\n'.join(texto))
         self.pintar_previa(previsao)
         if resultado['novas']:
@@ -368,6 +417,9 @@ class ResolverConexoes(QDialog):
             self.status.setText(simulador.justificar(resultado))
             return
         pendentes=resultado['restantes']
+        if plano.get('separacao') and pendentes:
+            self.status.setText('A exceção local ainda deixa pendências na parte investigada. Confira a origem da união.')
+            return
         if not plano['operacoes'] and pendentes:
             self.status.setText('As decisões mantêm a inconsistência atual. Revise uma ligação ou mantenha pendente.')
             return
@@ -390,6 +442,9 @@ class ResolverConexoes(QDialog):
             itens.extend((papel,QgsGeometry.fromPointXY(QgsPointXY(*n['xy']))) for n in previsao[chave])
         rotulos=[]
         if proposta is not None:
+            if proposta.get('local'):
+                itens.extend(('evento',QgsGeometry.fromPointXY(QgsPointXY(*xy))) for p in proposta['separacao']
+                             if (xy:=motor._ponto(partes,p)) is not None)
             for x in self.ligacoes:
                 r=x['registro']
                 u=r['uuid']

@@ -106,6 +106,8 @@ def executar(prep, contexto, parametros, participantes, cancelar=None, etapa=lam
             candidatas.append(r)
     resultado=construir(tubos,junctions,origens=candidatas,conexoes=[*conexoes,*ligacoes],cancelar=cancelar,
                          etapa=etapa,registrar_unioes=registrar_unioes,**parametros)
+    if registrar_unioes:
+        resultado['ancoras_uniao']={j['uid']:[p.x(),p.y()] for j in junctions if (p:=j['geom'].asPoint())}
     _distancias_origens(resultado,tubos,candidatas,prep[1],prep[2],cancelar)
     equipamentos_ligados={r['equipamento'] for r in candidatas if r.get('equipamento')
                           and r['uuid'] in resultado['origens_validas']}

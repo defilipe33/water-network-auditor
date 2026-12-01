@@ -73,7 +73,7 @@ def investigar(foto,pipe,vigentes,cancelar=None):
     ligacoes=[]
     for u,r in {**atual,**participantes}.items():
         verificar_cancelamento(cancelar)
-        if r.get('excluido') or r.get('substituida_por'):continue
+        if (r.get('excluido') or r.get('substituida_por')) and u not in participantes:continue
         portas=list(map(tuple,r.get('portas',())))
         fs=[f for pu,f in portas if pu==parte]
         if not portas_no.intersection(portas) and not any(a[1]-distancia_frac<=f<=b[1]+distancia_frac for f in fs):
@@ -95,8 +95,11 @@ def investigar(foto,pipe,vigentes,cancelar=None):
             referencia='REFERENCIA_ALTERADA'
         if not r.get('habilitado',True):
             motivos.append('Ligação desabilitada no cadastro.')
+        vigente=atual.get(u)
         ligacoes.append(dict(registro=r,participa=u in participantes,situacao=referencia or 'FORA_DA_HIPOTESE',
             ultima_revisao=atual.get(u,{}).get('rev'),fracoes=fs,pontos=pontos,motivos=motivos,
+            indisponivel=bool(vigente and (vigente.get('excluido') or vigente.get('substituida_por')
+                                          or not vigente.get('habilitado',True))),
             referencia_incompativel=incompativel,
             coordenada=_ponto(tubos,(parte,fs[0])) if fs else None))
     elo=_cadeia([x['registro'] for x in ligacoes if x['situacao']=='APLICADA'],a,b)
@@ -124,7 +127,7 @@ def _reposicionar(r,portas,tubos,tolerancia):
                 candidato_anterior=r.get('candidato'),portas_anteriores=r['portas'])
 
 
-def planejar(foto,analise,escolhas,*,edicoes=None,consolidar=None,notas=None):
+def planejar(foto,analise,escolhas,*,edicoes=None,consolidar=None,notas=None,separacao=None):
     """Retorna as revisões a gravar e os participantes a executar em memória."""
     registros={x['registro']['uuid']:x for x in analise['ligacoes']}
     edicoes=edicoes or {}
@@ -164,7 +167,7 @@ def planejar(foto,analise,escolhas,*,edicoes=None,consolidar=None,notas=None):
         r=x['registro']
         nova=None
         if d==MANTER:
-            if not r.get('habilitado',True):
+            if not r.get('habilitado',True) or x.get('indisponivel'):
                 raise ValueError('Habilite a ligação no cadastro e confira sua revisão antes de incluí-la.')
             if x['referencia_incompativel'] and u not in edicoes:
                 raise ValueError('Revise a referência alterada antes de incluir esta ligação.')
@@ -198,7 +201,24 @@ def planejar(foto,analise,escolhas,*,edicoes=None,consolidar=None,notas=None):
     if len({r['candidato'] for r in participantes.values() if r.get('candidato')})!=sum(
            bool(r.get('candidato')) for r in participantes.values()):
         raise ValueError('A nova hipótese selecionaria mais de uma interpretação da mesma candidata.')
-    dados=dict(escolhas=escolhas,notas=notas,revisoes={u:x['ultima_revisao'] for u,x in registros.items()},
+    revisoes={u:x['ultima_revisao'] for u,x in registros.items()}
+    if separacao is not None:
+        a,b=sorted(map(tuple,separacao))
+        if (a==b or any(p[1] not in (0.,1.) for p in (a,b))
+                or any(_ponto(tubos,p) is None for p in (a,b))):
+            raise ValueError('A exceção local precisa de duas extremidades GIS distintas e disponíveis.')
+        if not any({a,b}<=set(map(tuple,n['portas'])) for n in analise['nos'].values()):
+            raise ValueError('As extremidades precisam pertencer ao nó investigado na fotografia.')
+        uid=digest(['excecao-agrupamento',foto['uuid'],a,b])
+        regra=dict(uuid=uid,rev=None,tipo='CONEXAO',portas=[list(a),list(b)],
+                   nome='Separar agrupamento local no ModelBuilder',situacao='HIPOTETICA',
+                   decisao='SEPARADA',categoria_candidata='EXTREMIDADES_PROXIMAS',
+                   acompanhamento='PENDENTE',habilitado=True,excecao_agrupamento=True,
+                   nota='Exceção de agrupamento automático na hipótese derivada.')
+        participantes[uid]=regra
+        revisoes[uid]=None
+        operacoes[uid]=dict(rev=None,antecessora=None,incluir=True,dados=regra)
+    dados=dict(escolhas=escolhas,notas=notas,revisoes=revisoes,separacao=separacao,
                operacoes=operacoes,consolidada_em=consolidar)
     return dict(**dados,assinatura=digest(dados),participantes=list(participantes.values()))
 

@@ -1,5 +1,7 @@
 # Water Network Auditor — GIS & WaterGEMS
 
+A **1.19.5** explica buscas sem solução, permite investigar relações protegidas e testa correções localizadas antes de alterar a hipótese. [Guia de investigação e correção local](documentacao/publica/MODELBUILDER_1_19_5.md).
+
 A **1.19.4** simula alternativas de correção topológica, compara o impacto na rede e mostra a cadeia de uniões entre as portas. [Guia do simulador de conexões](documentacao/publica/MODELBUILDER_1_19_4.md).
 
 A **1.19.3** reúne no ModelBuilder as ligações que precisam de revisão, calcula uma prévia das decisões e atualiza a fila após executar e validar a hipótese derivada. [Guia da resolução de conexões conflitantes](documentacao/publica/MODELBUILDER_1_19_3.md).
