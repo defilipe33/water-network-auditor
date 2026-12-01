@@ -42,7 +42,8 @@ def _aplicar_conexoes(topologia, candidatos, conexoes, tubos, cancelar):
             candidato.update(situacao=decisao, revisao=regra['rev'])
         if decisao == 'CONFIRMADA':
             for porta in portas[1:]:
-                topologia.unir(portas[0], porta)
+                origem='RELACAO_EXPLICITA' if regra.get('tipo')=='CONEXAO' else 'VINCULO_COMPLEMENTAR'
+                topologia.unir(portas[0], porta, origem, regra['uuid'])
             ids={p[0] for p in portas}
             setores={str(tubos[u]['setor_operacional']).strip() for u in ids
                      if tubos[u].get('setor_operacional') is not None}

@@ -289,8 +289,8 @@ class CorrecaoTopologica(QDialog):
         vigentes=tuple(pg.vigentes(self.pagina._complementos(),self.projeto).values()) if self.pagina._complementos() else ()
         def pronto(analise):
             if sip.isdeleted(self) or not self.chaves or self._atual()[0]!=uid:return
-            if not analise['ligacoes']:
-                self.status.setText('Nenhuma relação declarada foi encontrada para as portas ou o trecho. Confira a inferência de proximidade e as Junctions.')
+            if p['parte'] not in analise['tubos']:
+                self.status.setText('A parte do Pipe não está disponível na fotografia de conectividade.')
                 return
             self._resolver=ResolverConexoes(self,analise,p,uid)
             self._resolver.show()

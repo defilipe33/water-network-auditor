@@ -14,7 +14,9 @@ from .validacao_modelbuilder_gis import EPS
 MANTER='MANTER'
 EXCLUIR='FORA_DA_HIPOTESE'
 REJEITAR='SEM_CONEXAO'
-DECISOES={MANTER:'Manter na hipótese',EXCLUIR:'Deixar fora da nova hipótese',REJEITAR:'Registrar Sem conexão'}
+PRESERVAR='PRESERVAR_REVISAO'
+DECISOES={MANTER:'Manter na hipótese',EXCLUIR:'Deixar fora da nova hipótese',REJEITAR:'Registrar Sem conexão',
+         PRESERVAR:'Preservar situação atual'}
 
 
 def _ponto(tubos,porta):
@@ -181,7 +183,7 @@ def planejar(foto,analise,escolhas,*,edicoes=None,consolidar=None,notas=None):
             if x['referencia_incompativel'] or u in edicoes:
                 nova.update(candidato=None,candidato_anterior=r.get('candidato'),portas_anteriores=r['portas'])
             participantes[u]=nova
-        else:
+        elif d==EXCLUIR:
             participantes.pop(u,None)
         if nova:
             if x['ultima_revisao']!=r['rev']:
@@ -201,12 +203,14 @@ def planejar(foto,analise,escolhas,*,edicoes=None,consolidar=None,notas=None):
     return dict(**dados,assinatura=digest(dados),participantes=list(participantes.values()))
 
 
-def impacto(antes,depois,analise,conjuntos,plano=None):
+def impacto(antes,depois,analise,conjuntos,plano=None,*,partes_globais=None):
     partes={analise['parte']}|{u for x in analise['ligacoes'] for u,_ in x['registro']['portas']}
     if plano:
         partes.update(u for op in plano['operacoes'].values() for u,_ in (op['dados'] or {}).get('portas',()))
     no_a={n['uid'] for n in antes['nos']}
     no_b={n['uid'] for n in depois['nos']}
+    removidos=no_a-no_b
+    novos=no_b-no_a
     def arestas(f):
         return [{**e,'uid':digest(['segmento_gis',e['tubo'],e['inicio'],e['fim']])}
                 for e in f['arestas'] if e['tubo'] in partes]
@@ -214,16 +218,18 @@ def impacto(antes,depois,analise,conjuntos,plano=None):
     mudancas={e['uid']:(e['a'],e['b']) for e in a}
     segs={e['uid']:(e['a'],e['b']) for e in b}
     partes_alteradas={e['tubo'] for e in (*a,*b) if mudancas.get(e['uid'])!=segs.get(e['uid'])}
+    if partes_globais is not None:
+        partes_alteradas.update(partes_globais)
     def componentes(f):
         return [g for g in f['componentes'] if partes.intersection(g['tubos'])]
     eqs=[e for e in antes.get('equipamentos',()) if any(
         partes_alteradas.intersection({u for u,_ in d.get('portas',())}|set(d.get('tubos_uid',())))
         for d in e.get('declaracoes',()))]
     sets=[s['nome'] for s in conjuntos if any(m.get('parte') in partes_alteradas
-        or m.get('uid') in (no_a-no_b) or any(u in partes_alteradas for u,_ in m.get('portas',()))
+        or m.get('uid') in removidos or any(u in partes_alteradas for u,_ in m.get('portas',()))
         for m in s['membros'])]
-    return dict(antes=a,depois=b,novos_nos=sorted(no_b-no_a),removidos_nos=sorted(no_a-no_b),
+    return dict(antes=a,depois=b,novos_nos=sorted(novos),removidos_nos=sorted(removidos),
                 nos_antes=[n for n in antes['nos'] if n['uid'] in analise['nos']],
-                nos_depois=[n for n in depois['nos'] if n['uid'] in no_b-no_a],
+                nos_depois=[n for n in depois['nos'] if n['uid'] in novos and any(u in partes for u,_ in n['portas'])],
                 componentes_antes=componentes(antes),componentes_depois=componentes(depois),
                 afetadas=sorted(partes_alteradas),equipamentos=eqs,conjuntos=sets)

@@ -4,13 +4,14 @@ import sqlite3
 
 from qgis.PyQt import sip
 from qgis.PyQt.QtCore import Qt
-from qgis.PyQt.QtWidgets import QComboBox,QDialog,QHBoxLayout,QInputDialog,QLineEdit,QPlainTextEdit,QVBoxLayout
+from qgis.PyQt.QtWidgets import QComboBox,QDialog,QHBoxLayout,QInputDialog,QMessageBox,QPlainTextEdit,QVBoxLayout
 from qgis.core import QgsGeometry,QgsPointXY,QgsProject
 
 from . import entradas_grafo_gis as entradas
 from . import hipoteses_gis as hg
 from . import persistencia_grafo_gis as pg
 from . import resolver_conexoes_modelbuilder as motor
+from . import simulador_conexoes_modelbuilder as simulador
 from .executar_grafo_gis import executar
 from .investigacao_gis import geometria
 from .mapa_topologia_gis import IndiceSelecao,_transformar,escolher,fracao_clicada
@@ -43,6 +44,7 @@ class ResolverConexoes(QDialog):
         self.notas={}
         self.escolhas={}
         self.plano=None
+        self._solucoes=None
         self._token=0
         self.indice=None
         self._capturando=False
@@ -87,8 +89,8 @@ class ResolverConexoes(QDialog):
                 ACOMPANHAMENTO.get(r.get('acompanhamento'),'Pendente'),None),u)
             c=QComboBox()
             for k,texto in motor.DECISOES.items():c.addItem(texto,k)
-            c.setCurrentIndex(c.findData(motor.REJEITAR if x['participa'] and r.get('decisao')=='SEPARADA'
-                                        else motor.MANTER if x['situacao']=='APLICADA' else motor.EXCLUIR))
+            c.setCurrentIndex(c.findData(motor.MANTER if x['situacao']=='APLICADA' and not x['referencia_incompativel']
+                                        else motor.PRESERVAR))
             c.currentIndexChanged.connect(self._invalidar)
             self.tabela.setCellWidget(i,7,c)
             self.escolhas[u]=c
@@ -96,6 +98,7 @@ class ResolverConexoes(QDialog):
         self.tabela.cellClicked.connect(lambda i,_:self._acao(lambda:self._mostrar_ligacao(self.ligacoes[i])))
         faixa=QHBoxLayout()
         v.addLayout(faixa)
+        botao(faixa,'Encontrar soluções…',lambda:self._acao(self.encontrar_solucoes))
         botao(faixa,'Mostrar todas no mapa',lambda:self._acao(self.destacar))
         botao(faixa,'Histórico da ligação…',lambda:self._acao(self.historico))
         botao(faixa,'Revisar referência ou posição no mapa…',lambda:self._acao(self.editar_mapa))
@@ -123,6 +126,8 @@ class ResolverConexoes(QDialog):
                 motor.duplicatas_conexoes_gis.ROTULOS[d['tipo']] for d in self.analise['duplicatas'])
         else:
             textos.append('A auditoria de duplicatas não encontrou equivalências demonstráveis neste grupo.')
+        if not self.ligacoes:
+            textos.append('Nenhuma ligação declarada foi encontrada. A busca pode investigar uniões automáticas.')
         for x in self.ligacoes:
             r=x['registro']
             if x['ultima_revisao']!=r['rev']:
@@ -255,6 +260,35 @@ class ResolverConexoes(QDialog):
             raise ValueError('Registre a pendência sem alterar as relações.')
         plano=motor.planejar(self.foto,self.analise,{u:c.currentData() for u,c in self.escolhas.items()},
             edicoes=self.edicoes,notas=self.notas,consolidar=self.principal.currentData() if self.principal.isEnabled() else None)
+        carregar,executar_gis=self._contexto_simulacao()
+        conjuntos=tuple(self.assistente.conjuntos.values())
+        tolerancia,segmentar,correcoes=self._parametros_validacao()
+        f=self.foto
+        def trabalho(parar,etapa):
+            inv=carregar(parar,etapa)
+            ref=simulador.referencia(f,tolerancia,parar,segmentar=segmentar,correcoes=correcoes)
+            depois=executar_gis(inv,f['parametros'],plano['participantes'],parar,etapa)
+            return simulador.avaliar(f,depois,self.analise,self.pipe,plano,conjuntos,ref,tolerancia,parar,
+                segmentar=segmentar,correcoes=correcoes if not plano['operacoes'] else None)
+        token=self._token
+        def pronto(resultado):
+            if not sip.isdeleted(self) and token==self._token and self.pagina.foto is f:
+                self._mostrar_previa(plano,resultado)
+        self.status.setText('Calculando a topologia proposta com as fontes verificadas…')
+        worker=self.pagina._tarefa_cartografica('Prévia de resolução de ligações',trabalho,pronto)
+        if worker:
+            op=self.pagina.app.atividades.atual
+            def conferir():
+                if not sip.isdeleted(self) and token==self._token and op.estado!='CONCLUIDO':
+                    self.status.setText(self.pagina.status.text() or 'Prévia não concluída.')
+            worker.finished.connect(conferir)
+
+    def _parametros_validacao(self):
+        from .correcao_modelbuilder import do_pacote
+        return (self.assistente.tolerancia.value(),self.assistente.aneis.isChecked(),
+                do_pacote(self.assistente._correcoes(),self.foto['uuid']))
+
+    def _contexto_simulacao(self):
         p=self.pagina._projeto()
         f=self.foto
         config=f.get('configuracao')
@@ -269,27 +303,47 @@ class ResolverConexoes(QDialog):
                               QgsProject.instance().transformContext(),redes=redes,unidades=config['unidades'])
         if hg.configuracao(prep,f['modelo_rev'],f['parametros'])!=config:
             raise ValueError('As fontes ou os parâmetros diferem da execução que está sendo corrigida.')
-        conjuntos=tuple(self.assistente.conjuntos.values())
-        def trabalho(parar,etapa):
+        def carregar(parar,etapa):
             inv=entradas.ler(prep,parar,etapa)
             if hg.assinatura_inventario(inv)!=assinatura:
                 raise ValueError('O conteúdo das fontes mudou. Gere uma nova execução antes de revisar as ligações.')
-            depois=executar(prep,{},f['parametros'],plano['participantes'],parar,etapa,inventario=inv)
-            return motor.impacto(f,depois,self.analise,conjuntos,plano)
-        token=self._token
-        def pronto(previsao):
-            if not sip.isdeleted(self) and token==self._token and self.pagina.foto is f:
-                self._mostrar_previa(plano,previsao)
-        self.status.setText('Calculando a topologia proposta com as fontes verificadas…')
-        worker=self.pagina._tarefa_cartografica('Prévia de resolução de ligações',trabalho,pronto)
-        if worker:
-            op=self.pagina.app.atividades.atual
-            def conferir():
-                if not sip.isdeleted(self) and token==self._token and op.estado!='CONCLUIDO':
-                    self.status.setText(self.pagina.status.text() or 'Prévia não concluída.')
-            worker.finished.connect(conferir)
+            return inv
+        def executar_gis(inv,parametros,participantes,parar,etapa=lambda *_:None,registrar=False):
+            return executar(prep,{},parametros,participantes,parar,etapa,inventario=inv,registrar_unioes=registrar)
+        return carregar,executar_gis
 
-    def _mostrar_previa(self,plano,previsao):
+    def encontrar_solucoes(self):
+        if self.pagina.central.ocupado():return
+        from .simulador_conexoes_modelbuilder_ui import SolucoesConexoes
+        if self._solucoes is not None and not sip.isdeleted(self._solucoes):
+            self._solucoes.show()
+            self._solucoes.raise_()
+            return
+        self._solucoes=SolucoesConexoes(self)
+        self._solucoes.show()
+        self._solucoes.iniciar()
+
+    def utilizar_proposta(self,proposta):
+        if proposta['situacao']!=simulador.VALIDA or not proposta.get('operacoes') or proposta.get('diagnostico'):
+            raise ValueError('Escolha uma alternativa válida que permita aplicação.')
+        if self.edicoes and self.edicoes!=proposta['edicoes']:
+            resposta=QMessageBox.question(self,'Posições em edição',
+                'Substituir as posições em edição pelas posições desta proposta?',QMessageBox.Yes|QMessageBox.No)
+            if resposta!=QMessageBox.Yes:return False
+        self.edicoes=dict(proposta['edicoes'])
+        principal=proposta['consolidar']
+        self.rapida.setCurrentIndex(self.rapida.findData('CONSOLIDAR' if principal else None))
+        if principal:self.principal.setCurrentIndex(self.principal.findData(principal))
+        # O planejador reproduz as decisões efetivas a partir destas escolhas de entrada.
+        for u,decisao in proposta['escolhas'].items():
+            self.escolhas[u].setCurrentIndex(self.escolhas[u].findData(decisao))
+        self._invalidar()
+        self.status.setText('Proposta carregada. Revise as decisões e calcule a prévia antes de salvar.')
+        self.raise_()
+        return True
+
+    def _mostrar_previa(self,plano,resultado):
+        previsao=resultado['impacto']
         partes=self.analise['tubos']
         texto=[]
         for chave in ('antes','depois'):
@@ -302,31 +356,59 @@ class ResolverConexoes(QDialog):
         letras={x['registro']['uuid']:x['letra'] for x in self.ligacoes}
         texto.extend(['',*(f'{letras[u]} · {motor.DECISOES[d]}' for u,d in plano['escolhas'].items()),
             f"{len(previsao['novos_nos'])} nó(s) novo(s) · {len(previsao['removidos_nos'])} nó(s) substituído(s)",
-            f"Tubulações com alteração: {', '.join(nome(partes[u]) for u in previsao['afetadas']) or 'nenhuma'}",
+            f"Tubulações com alteração: {', '.join(nome(partes.get(u,{'uid':u})) for u in previsao['afetadas']) or 'nenhuma'}",
             f"Equipamentos para conferir: {', '.join(nome(e) for e in previsao['equipamentos']) or 'nenhum identificado'}",
             f"Selection Sets para conferir: {', '.join(previsao['conjuntos']) or 'nenhum identificado'}"])
         self.texto.setPlainText('\n'.join(texto))
-        itens=[]
-        for chave,papel in (('antes','correcao_original'),('depois','correcao_segmento')):
-            for e in previsao[chave]:
-                if e['tubo']!=self.pipe['parte']:continue
-                g=geometria(partes[e['tubo']]['wkb'])
-                itens.append((papel,type(g)(g.constGet().curveSubstring(e['inicio']*g.length(),e['fim']*g.length()))))
-        for chave,papel in (('nos_antes','local'),('nos_depois','inicio_corredor')):
-            itens.extend((papel,QgsGeometry.fromPointXY(QgsPointXY(*n['xy']))) for n in previsao[chave])
-        self.pagina.central.mapa.destacar_investigacao(itens,self.pagina.crs_foto,True,toda_extensao=True)
-        pendentes=[e for e in previsao['depois'] if e['a']==e['b']]
-        novos={e['uid'] for e in pendentes}-{e['uid'] for e in previsao['antes'] if e['a']==e['b']}
-        if novos:
-            self.status.setText('A proposta gera novas arestas com o mesmo nó nas pontas. Revise as posições ou decisões.')
+        self.pintar_previa(previsao)
+        if resultado['novas']:
+            self.status.setText(f"A proposta gera {len(resultado['novas'])} nova(s) pendência(s) crítica(s) na rede. Revise as decisões.")
             return
+        if resultado['situacao']==simulador.INDETERMINADA:
+            self.status.setText(simulador.justificar(resultado))
+            return
+        pendentes=resultado['restantes']
         if not plano['operacoes'] and pendentes:
             self.status.setText('As decisões mantêm a inconsistência atual. Revise uma ligação ou mantenha pendente.')
             return
         self.plano=plano
         self.salvar_b.setEnabled(True)
-        self.status.setText('A proposta ainda contém uma pendência nas partes envolvidas.' if pendentes else
+        self.status.setText('A proposta ainda contém uma pendência na parte investigada.' if pendentes else
                             'Prévia calculada. A resolução será confirmada na validação do pacote após a nova execução.')
+
+    def pintar_previa(self,previsao,*,proposta=None,aproximar=True):
+        partes=self.analise['tubos']
+        itens=[]
+        alvo=self.pipe['parte']
+        for chave,papel in (('antes','correcao_original'),('depois','correcao_segmento')):
+            for e in previsao[chave]:
+                if proposta is None and e['tubo']!=alvo:continue
+                t=partes.get(e['tubo'])
+                if not t or not (g:=geometria(t['wkb'])):continue
+                itens.append((papel,type(g)(g.constGet().curveSubstring(e['inicio']*g.length(),e['fim']*g.length()))))
+        for chave,papel in (('nos_antes','local'),('nos_depois','inicio_corredor')):
+            itens.extend((papel,QgsGeometry.fromPointXY(QgsPointXY(*n['xy']))) for n in previsao[chave])
+        rotulos=[]
+        if proposta is not None:
+            for x in self.ligacoes:
+                r=x['registro']
+                u=r['uuid']
+                mantida=u in proposta['mantidas']
+                if not mantida and u not in proposta['fora']:continue
+                portas=proposta['edicoes'].get(u,r['portas'])
+                if mantida and proposta['consolidar']:
+                    principal=next(y['registro'] for y in self.ligacoes if y['registro']['uuid']==proposta['consolidar'])
+                    ps=proposta['edicoes'].get(principal['uuid'],principal['portas'])
+                    if proposta['escolhas'][u]==motor.MANTER:
+                        f=next(f for t,f in ps if t==alvo)
+                        portas=[(t,f if t==alvo else pos) for t,pos in portas]
+                pontos=[(p,motor._ponto(partes,p)) for p in portas]
+                if ponto:=next((xy for (t,_),xy in pontos if t==alvo and xy),None):
+                    rotulos.append((x['letra']+(' +' if mantida else ' −'),ponto))
+                itens.extend(('inicio_corredor' if mantida else 'evento',QgsGeometry.fromPointXY(QgsPointXY(*xy)))
+                             for _,xy in pontos if xy)
+        self.pagina.central.mapa.destacar_investigacao(itens,self.pagina.crs_foto,aproximar,toda_extensao=True,
+            rotulos=rotulos)
 
     def salvar(self):
         if not self.plano:raise ValueError('Calcule a prévia antes de salvar.')

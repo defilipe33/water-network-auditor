@@ -1,5 +1,7 @@
 # Water Network Auditor — GIS & WaterGEMS
 
+A **1.19.4** simula alternativas de correção topológica, compara o impacto na rede e mostra a cadeia de uniões entre as portas. [Guia do simulador de conexões](documentacao/publica/MODELBUILDER_1_19_4.md).
+
 A **1.19.3** reúne no ModelBuilder as ligações que precisam de revisão, calcula uma prévia das decisões e atualiza a fila após executar e validar a hipótese derivada. [Guia da resolução de conexões conflitantes](documentacao/publica/MODELBUILDER_1_19_3.md).
 
 A **1.19.2** acrescenta correção topológica guiada, destino editável, Labels de extremidade nas camadas de Pipes e preparação GIS de equipamentos por tipo. [Guia e diagnóstico técnico da 1.19.2](documentacao/publica/MODELBUILDER_1_19_2.md).

@@ -27,9 +27,10 @@ ROTULOS = {
 
 
 class Uniao:
-    def __init__(self):
+    def __init__(self, registrar=False):
         self.pais = {}
         self.tamanhos = {}
+        self.unioes = [] if registrar else None
 
     def raiz(self, porta):
         if porta not in self.pais:
@@ -40,10 +41,13 @@ class Uniao:
             porta = self.pais[porta]
         return porta
 
-    def unir(self, a, b):
+    def unir(self, a, b, motivo=None, referencia=None):
+        portas = (a, b)
         a, b = self.raiz(a), self.raiz(b)
         if a == b:
             return
+        if self.unioes is not None:
+            self.unioes.append((*portas, motivo, referencia))
         if self.tamanhos[a] < self.tamanhos[b]:
             a, b = b, a
         self.pais[b] = a
@@ -121,7 +125,7 @@ def _agrupar_portas(extremos, ancoras, estrategia, tolerancia, inferir_proximas,
         membros = por_ancora[j]
         if (not tem_separacao(membros)
                 and all(len(ancoras_por_extremo[k]) == 1 and membros <= vizinhos[k] | {k} for k in membros)):
-            uniao.unir(extremos[i][0], ('J', ancoras[j]['uid']))
+            uniao.unir(extremos[i][0], ('J', ancoras[j]['uid']), 'JUNCTION_CADASTRADA', ancoras[j]['uid'])
     if estrategia != 'CADASTRADAS':
         visitados = set()
         for i, ponto in enumerate(pontos):
@@ -133,7 +137,9 @@ def _agrupar_portas(extremos, ancoras, estrategia, tolerancia, inferir_proximas,
             visitados.update(grupo)
             if not tem_separacao(grupo) and (inferir_proximas or all(ponto.distance(pontos[k]) <= EPS for k in grupo)):
                 for k in grupo:
-                    uniao.unir(extremos[i][0], extremos[k][0])
+                    distancia = ponto.distance(pontos[k]) if uniao.unioes is not None else 0.
+                    tipo = 'EXTREMIDADES_COINCIDENTES' if distancia<=EPS else 'INFERENCIA_EXTREMIDADES'
+                    uniao.unir(extremos[i][0], extremos[k][0], tipo, distancia)
 
     candidatos = []
     for i, (porta, ponto) in enumerate(extremos):
@@ -215,7 +221,7 @@ def _montar_segmentos(tubos, linhas, uniao):
         acumuladas=[]
         for p in sorted(portas[u]):
             if acumuladas and (p-acumuladas[-1])*t['comprimento_m']<=EPS and (p,acumuladas[-1])!=(1.,0.):
-                uniao.unir((u,acumuladas[-1]),(u,p))
+                uniao.unir((u,acumuladas[-1]),(u,p), 'DIVISAO_COINCIDENTE', t['comprimento_m']*(p-acumuladas[-1]))
                 if p==1.:acumuladas[-1]=p
             else:acumuladas.append(p)
         portas[u]=acumuladas
@@ -247,7 +253,7 @@ def _montar_segmentos(tubos, linhas, uniao):
 
 def construir(tubos, junctions=(), *, tolerancia=.20, estrategia='COMBINAR',
               inferir_proximas=False, conexoes=(), origens=(), limite_mm=200.,
-              cancelar=None, etapa=lambda *_:None):
+              cancelar=None, etapa=lambda *_:None, registrar_unioes=False):
     """Recebe geometrias métricas copiadas. Toda linha mantém identidade e comprimento originais."""
     if not isfinite(tolerancia) or not 0 <= tolerancia <= 100 or estrategia not in ESTRATEGIAS:
         raise ValueError('Confira a tolerância em metros e a estratégia de Junctions.')
@@ -262,7 +268,7 @@ def construir(tubos, junctions=(), *, tolerancia=.20, estrategia='COMBINAR',
     cadastrados = [(t,g) for t,g in zip(tubos,linhas) if not t.get('proposta_uid')]
     extremos = [((t['uid'],pos), g.interpolate(pos*t['comprimento_m'])) for t,g in cadastrados
                 for pos in (0.,1.)]
-    topologia = Uniao()
+    topologia = Uniao(registrar_unioes)
     for t in tubos:
         for pos in (0.,1.):topologia.raiz((t['uid'],pos))
     etapa(0, 'Conferindo extremidades e Junctions')
@@ -274,6 +280,8 @@ def construir(tubos, junctions=(), *, tolerancia=.20, estrategia='COMBINAR',
     etapa(0, 'Aplicando as relações selecionadas e verificando componentes')
     from .diagnosticos_grafo_gis import concluir
     resultado = concluir(tubos, linhas, topologia, candidatos, conexoes, origens, limite_mm, cancelar)
+    if registrar_unioes:
+        resultado['unioes'] = topologia.unioes
     from .prioridade_cruzamentos import classificar
     for r in resultado['diagnosticos']:
         if r['tipo'] == 'CRUZAMENTO':

@@ -231,7 +231,9 @@ class MapaFontes(QObject):
             anotacao.setMapPositionCrs(crs)
             anotacao.setMapPosition(QgsPointXY(*xy))
             anotacao.setFrameSizeMm(QSizeF(9,8))
-            anotacao.setFrameOffsetFromReferencePointMm(QPointF(3+10*(i//5),-8-8*(i%5)))
+            coluna,linha=divmod(i//2,5)
+            lado=1 if i%2==0 else -1
+            anotacao.setFrameOffsetFromReferencePointMm(QPointF(lado*(4+12*coluna)-(9 if lado<0 else 0),-9-11*linha))
             item=QgsMapCanvasAnnotationItem(anotacao,self.canvas)
             self._anotacoes.append(anotacao)
             self.itens.append(item)

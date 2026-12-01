@@ -83,8 +83,10 @@ def _distancias_origens(resultado, tubos, origens, destino, transformacoes, canc
             c['origem_mais_proxima']=dict(distancia_m=melhor[0],uuid=melhor[1])
 
 
-def executar(prep, contexto, parametros, participantes, cancelar=None, etapa=lambda *_:None, inventario=None):
+def executar(prep, contexto, parametros, participantes, cancelar=None, etapa=lambda *_:None, inventario=None,
+             *, registrar_unioes=False):
     tubos,junctions,equipamentos,areas,avisos = inventario if inventario is not None else ler(prep,cancelar,etapa)
+    equipamentos=[dict(e,declaracoes=list(e['declaracoes'])) if 'declaracoes' in e else dict(e) for e in equipamentos]
     fontes=[f for f,_,_ in prep[0]]
     declarados=_declaracoes_existentes(fontes,tubos,equipamentos)
     origens=[r for r in participantes if r['tipo']=='ORIGEM']
@@ -103,7 +105,7 @@ def executar(prep, contexto, parametros, participantes, cancelar=None, etapa=lam
         else:
             candidatas.append(r)
     resultado=construir(tubos,junctions,origens=candidatas,conexoes=[*conexoes,*ligacoes],cancelar=cancelar,
-                         etapa=etapa,**parametros)
+                         etapa=etapa,registrar_unioes=registrar_unioes,**parametros)
     _distancias_origens(resultado,tubos,candidatas,prep[1],prep[2],cancelar)
     equipamentos_ligados={r['equipamento'] for r in candidatas if r.get('equipamento')
                           and r['uuid'] in resultado['origens_validas']}
