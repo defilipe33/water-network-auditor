@@ -42,7 +42,7 @@ def no_ja_conectado(pipes,origem,destino):
     return False
 
 
-def planejar_anel(p,no,fracao=.5,no_intermediario=None):
+def planejar_anel(p,no,fracao=.5,no_intermediario=None,*,micro=None):
     """Planeja a divisão sem alterar a fotografia nem unir nós por proximidade."""
     g=linha(p)
     if (not g or g.type()!=QgsWkbTypes.LineGeometry or g.isMultipart() or not g.isSimple()
@@ -52,18 +52,29 @@ def planejar_anel(p,no,fracao=.5,no_intermediario=None):
     ps=g.asPolyline()
     ponta=(ps[0].x(),ps[0].y()) if ps else ()
     fim=(ps[-1].x(),ps[-1].y()) if ps else ()
-    if len(ps)<4 or not g.isGeosValid() or dist(ponta,fim)>EPS or dist(ponta,no['xy'])>EPS:
-        raise ValueError('O traçado não é um anel simples ancorado ao nó original.')
     comprimento=g.length()
+    natureza='DIVISAO_EXPORTACAO_ANEL'
+    if micro is None:
+        if len(ps)<4 or not g.isGeosValid() or dist(ponta,fim)>EPS or dist(ponta,no['xy'])>EPS:
+            raise ValueError('O traçado não é um anel simples ancorado ao nó original.')
+    else:
+        tolerancia,limite=micro
+        if (len(ps)<2 or not g.isGeosValid() or p['natureza']!='DIVISAO_VIRTUAL'
+                or (p['inicio'],p['fim'])==(0.,1.) or not limite or comprimento>limite
+                or dist(ponta,fim)<=EPS or not all(dist(x,no['xy'])<=tolerancia for x in (ponta,fim))
+                or no_intermediario):
+            raise ValueError('A divisão conservativa exige um microsegmento virtual válido com ambas as pontas dentro '
+                             'da tolerância de conferência do mesmo nó original. Revise as ligações quando esse critério falhar.')
+        natureza='DIVISAO_EXPORTACAO_MICRO'
     ponto=g.interpolate(comprimento*fracao).asPoint()
     meio=(ponto.x(),ponto.y())
-    if min(fracao,1-fracao)*comprimento<=EPS or dist(meio,ponta)<=EPS:
+    if min(fracao,1-fracao)*comprimento<=EPS or dist(meio,ponta)<=EPS or dist(meio,no['xy'])<=EPS:
         raise ValueError('O corte está muito perto da extremidade do anel.')
     corte=p['inicio']+(p['fim']-p['inicio'])*fracao
     u=digest(['no-exportacao-anel',p['parte'],corte])
-    n=dict(no,uid=u,WNA_UID=u,xy=meio,portas=[[p['parte'],corte]],natureza='DIVISAO_EXPORTACAO_ANEL',
+    n=dict(no,uid=u,WNA_UID=u,xy=meio,portas=[[p['parte'],corte]],natureza=natureza,
            original=None,label=None,gis_id=None,WNA_ORIG_UID=None,WNA_ID_GIS=None,WNA_PROCEDENCIA='DERIVADO',
-           WNA_SITUACAO='DIVISAO_EXPORTACAO_ANEL')
+           WNA_SITUACAO=natureza)
     if no_intermediario:
         if (no_intermediario['uid']==no['uid'] or dist(meio,no_intermediario['xy'])>EPS or
                 not any(u==p['parte'] and abs(f-corte)*comprimento<=EPS
@@ -78,7 +89,7 @@ def planejar_anel(p,no,fracao=.5,no_intermediario=None):
             raise ValueError('O ponto escolhido produz um segmento degenerado.')
         uid=digest(['segmento_gis',p['parte'],f0,f1])
         trechos.append(dict(p,uid=uid,WNA_UID=uid,inicio=f0,fim=f1,no_a=i,no_b=j,
-                            comprimento_m=geom.length(),wkb=bytes(geom.asWkb()),natureza='DIVISAO_EXPORTACAO_ANEL',
+                            comprimento_m=geom.length(),wkb=bytes(geom.asWkb()),natureza=natureza,
                             WNA_PROCEDENCIA='DERIVADO',segmento_anterior=p['uid']))
     if abs(sum(r['comprimento_m'] for r in trechos)-comprimento)>EPS:
         raise ValueError('A divisão não preserva o comprimento do anel.')
@@ -132,8 +143,10 @@ def diagnosticar(previa,pipes,nos,tolerancia,*,segmentar=False,correcoes=None,ca
         elif a and a==b:
             fechado=dist(*ps)<=EPS
             correcao=correcoes.get(u)
+            micro=bool(correcao and correcao.get('operacao')=='MICROSEGMENTO')
             d=None
-            if fechado and not causas and (segmentar and not correcao or correcao and correcao['estado']=='APLICADA'):
+            if not causas and (fechado and segmentar and not correcao
+                               or correcao and correcao['estado']=='APLICADA' and (fechado or micro)):
                 try:
                     fracao=.5
                     intermediario=None
@@ -148,8 +161,11 @@ def diagnosticar(previa,pipes,nos,tolerancia,*,segmentar=False,correcoes=None,ca
                         if u_no and not no_ja_conectado(pipes,a,u_no):
                             raise ValueError('O nó escolhido pertence a outro componente. Revise a conexão na hipótese.')
                         intermediario=por_no.get(u_no)
-                    d=planejar_anel(p,por_no[a],fracao,intermediario)
+                    d=planejar_anel(p,por_no[a],fracao,intermediario,
+                        micro=(tolerancia,ref['tolerancia_grafo_m']) if micro else None)
                     no_novo,trechos=d
+                    if micro and any(dist(no_novo['xy'],q['xy'])<=EPS for v,q in por_no.items() if v not in invalidos):
+                        raise ValueError('O corte coincide com outro nó. Escolha uma posição distinta.')
                     if ((not intermediario and no_novo['uid'] in por_no) or no_novo['uid'] in novos
                             or any(t['uid'] in ids for t in trechos)):
                         raise ValueError('A divisão proposta reutilizaria uma identidade incompatível.')
@@ -162,8 +178,9 @@ def diagnosticar(previa,pipes,nos,tolerancia,*,segmentar=False,correcoes=None,ca
                 ids.update(t['uid'] for t in trechos)
                 preparados.extend(trechos)
                 substituidos[u]=trechos
-                problemas.append(dict(ref,codigo='ANEL_SEGMENTADO',gravidade='INFORMACAO',
-                    motivo='Anel simples segmentado na posição validada.',solucao='Confira os dois segmentos na saída.'))
+                problemas.append(dict(ref,codigo='MICROSEGMENTO_MATERIALIZADO' if micro else 'ANEL_SEGMENTADO',
+                    gravidade='INFORMACAO',motivo='Microsegmento subdividido com nó intermediário e comprimento preservado.'
+                    if micro else 'Anel simples segmentado na posição validada.',solucao='Confira os dois segmentos na saída.'))
                 continue
             causas.append(('ANEL_MESMO_NO' if fechado else 'MESMO_NO_PONTAS_DISTINTAS',
                            'Anel geométrico com o mesmo nó nas duas pontas.' if fechado else

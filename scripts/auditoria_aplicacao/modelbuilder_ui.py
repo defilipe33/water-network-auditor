@@ -170,6 +170,7 @@ class AssistenteModelBuilder(QDialog):
         f=formulario(etapa3)
         f.addRow('Atividade pretendida',self.atividade)
         botao(etapa3,'Incluir conjuntos salvos…',self.escolher_conjuntos)
+        botao(etapa3,'Gerenciar utilização das tubulações…',lambda:self._acao(self.gerenciar_pipes))
         etapa3.addWidget(aviso('A regra de atividade é independente do alcance. As exceções por Pipe físico continuam aplicáveis.'))
         etapa3.addStretch()
         final=self._aba('Validação e exportação')
@@ -217,6 +218,7 @@ class AssistenteModelBuilder(QDialog):
         navegar_registros(self.tabela_pendencias,self._localizar_pendencia,self._menu_pendencia,pagina.central.mapa.limpar)
         botao(final,'Diâmetros por fonte…',self.diametros)
         botao(final,'Cobertura por categoria…',lambda:self._acao(self.cobertura))
+        botao(final,'Associar equipamento à rede…',lambda:self._acao(self.associar_equipamento))
         self.corrigir_b=botao(final,'Corrigir pendências topológicas…',lambda:self._acao(self.corrigir_pendencias))
         botao(final,'Histórico de correções…',lambda:self._acao(lambda:self.corrigir_pendencias(historico=True)))
         botao(final,'Conferir importações ou reabrir pacotes…',self.abrir_historico)
@@ -256,9 +258,10 @@ class AssistenteModelBuilder(QDialog):
         v.addWidget(aviso('Cadastrados usa o inventário; preparados e exportados usam o escopo. '
                           'Um Pipe cadastrado pode ter vários segmentos. Pendências também podem ocorrer em itens preparados.'))
         t=TabelaGIS()
-        t.colunas(('Categoria','Cadastrados','Preparados','Pendentes','Exportados','Situação'))
+        t.colunas(('Categoria','Cadastrados','Associados','Preparados','Pendentes','Exportáveis','Exportados','Situação'))
         for r in m['cobertura']:
-            t.inserir((r['tipo'],r['cadastrados'],r['preparados'],r['pendentes'],r['exportados'],
+            t.inserir((r['tipo'],r['cadastrados'],r.get('associados'),r['preparados'],r['pendentes'],
+                       r.get('exportaveis'),r['exportados'],
                        'Preparação GIS' if r['situacao']=='PREPARACAO_GIS' else 'Inventário ou referência'))
         v.addWidget(t)
         botao(v,'Fechar',d.close)
@@ -540,13 +543,51 @@ class AssistenteModelBuilder(QDialog):
         dados=self.previa
         if cfg['escopo']=='ALCANCAVEL':
             dados=dict(dados,manifesto=dict(dados['manifesto'],origens=list(self.origens_escopo)))
+        from . import gestao_modelagem as gm
+        decisoes=gm.consultar(dados['manifesto'],pg.revisoes(self.pagina._complementos(),self.projeto['uuid']))
         assinatura=digest([cfg,sorted(escopo or ()),dados['manifesto']['origens'],
-                           [(r['uuid'],r['rev']) for r in selecoes],regra,anterior,observado])
+                           [(r['uuid'],r['rev']) for r in selecoes],regra,anterior,observado,
+                           {k:r.get('rev') for k,r in decisoes.items()}])
         if regra!='PREVIA':
             excecoes=dados['manifesto'].get('atividades_explicitas',{})
             dados=dict(dados,pipes=[dict(r,atividade=excecoes.get(r['original'],
                 'ATIVO' if regra=='HIPOTESE' and r['participacao']=='INCLUIDO' else 'A_DEFINIR')) for r in dados['pipes']])
+        dados=gm.aplicar_associacoes(gm.classificar(dados,decisoes[gm.USO]),decisoes[gm.EQUIPAMENTOS])
         return cfg,escopo,selecoes,dados,assinatura,anterior,observado
+
+    def recarregar_conjuntos(self):
+        self.conjuntos={u:r for u,r in _revisoes(self.pagina,'CONJUNTO_WG').items()
+                        if not r.get('arquivado') and r['topologia_uid']==self.foto['uuid']}
+        self.conjuntos_ids=[u for u in self.conjuntos_ids if u in self.conjuntos]
+        self.invalidar_validacao()
+
+    def gerenciar_pipes(self):
+        from .gestao_modelagem_ui import UsoPipes
+        dlg=getattr(self,'_gerenciador_pipes',None)
+        if dlg is not None and not sip.isdeleted(dlg):
+            dlg.raise_()
+            return dlg
+        self._gerenciador_pipes=UsoPipes(self)
+        self._gerenciador_pipes.show()
+        return self._gerenciador_pipes
+
+    def associar_equipamento(self,uid=None):
+        from .gestao_modelagem_ui import AssociarEquipamentos
+        dlg=getattr(self,'_gerenciador_equipamentos',None)
+        if dlg is not None and not sip.isdeleted(dlg):
+            if uid in dlg.equipamentos:
+                dlg.editar(uid)
+                dlg.atualizar_tabela()
+            dlg.raise_()
+            return dlg
+        self._gerenciador_equipamentos=AssociarEquipamentos(self,uid)
+        self._gerenciador_equipamentos.show()
+        return self._gerenciador_equipamentos
+
+    def atualizar_campos_equipamento(self,tipo,e):
+        for c,_ in self.campos.get(tipo,{}).values():
+            for k in sorted(e.get('atributos_originais') or {}):
+                if c.findData(k)<0:c.addItem(k,k)
 
     def _carregar_anterior(self,cfg,anterior,observado):
         if cfg['perfil']['modo']=='ATUALIZAR':
@@ -573,6 +614,8 @@ class AssistenteModelBuilder(QDialog):
             self._validado=(assinatura,m)
             self._conferir_observacoes(assinatura,cfg['escopo']=='COMPLETO' and 'PIPE' in cfg['perfil']['tipos'],dados)
             self._listar_pendencias()
+            inventario=getattr(self,'_gerenciador_equipamentos',None)
+            if inventario is not None and not sip.isdeleted(inventario):inventario.atualizar_tabela()
             self.parcial.setEnabled(bool(m['excluidos']))
             self.parcial.setChecked(False)
             cont=' · '.join(f'{GRAVIDADES[k]}: {n}' for k,n in m['gravidades'].items()) or 'Sem pendências'
@@ -643,6 +686,8 @@ class AssistenteModelBuilder(QDialog):
             QMessageBox.information(self,'Diagnóstico e relações',json.dumps(dados,ensure_ascii=False,indent=2,default=str))
         acoes=[('Consultar diagnóstico e relações…',consultar),
                ('Revisar na conectividade',lambda:self.revisar_pendencia(r))]
+        if r.get('classe')=='EQUIPAMENTO' and any(e['uid']==r.get('uid') for e in self.previa['equipamentos']):
+            acoes.insert(0,('Associar equipamento no mapa…',lambda:self._acao(lambda:self.associar_equipamento(r['uid']))))
         if r['gravidade']=='CRITICA' or r.get('codigo')=='SEGMENTO_CURTO_LIGACOES':
             acoes.append(('Abrir correção guiada…',lambda:self._acao(lambda:self.corrigir_pendencias(r))))
         return acoes

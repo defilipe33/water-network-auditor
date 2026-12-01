@@ -7,6 +7,7 @@ from auditoria_fronteiras.modelos import verificar_cancelamento
 from .investigacao_gis import geometria
 from .tipos_modelbuilder import DIRECIONAIS, PROPRIEDADES, atributos
 from .validacao_modelbuilder_gis import EPS, linha
+from .gestao_modelagem import atributos_vinculados
 
 
 def inserir(previa,pipes,nos,perfil,tolerancia,substituidos,cancelar):
@@ -27,11 +28,15 @@ def inserir(previa,pipes,nos,perfil,tolerancia,substituidos,cancelar):
         if any(d.get('portas') for d in e.get('declaracoes',())):
             pendencias[u]='Há declarações simultâneas de ponta e interior. Confira a posição do equipamento.'
             continue
-        valores=atributos(t,e.get('atributos_originais') or {},perfil)
+        valores=atributos_vinculados(e,atributos(t,e.get('atributos_originais') or {},perfil))
         if any(valores.get(k) is None for k in PROPRIEDADES[t]):
             continue
         if t in DIRECIONAIS and {valores['mb_jus'],valores['mb_mont']}!={'PORTA_A','PORTA_B'}:
             pendencias[u]='Para criar a divisão, indique os lados PORTA_A e PORTA_B nos campos de orientação.'
+            continue
+        if t in DIRECIONAIS and (valores['mb_estado']=='ATIVO' if t=='PUMP' else valores['mb_ajuste']<0 or
+                                 t in ('PRV','PSV','FCV') and valores['mb_ajuste']==0):
+            pendencias[u]='O estado ou ajuste hidráulico é incompatível com o equipamento.'
             continue
         partes={p for d in ds for p in d.get('tubos_uid',())}
         g=geometria(e.get('wkb'))
@@ -61,43 +66,44 @@ def inserir(previa,pipes,nos,perfil,tolerancia,substituidos,cancelar):
     complementos={}
     for p in pipes:
         verificar_cancelamento(cancelar)
-        propostas=por_pipe.get(p['uid'],())
-        if len(propostas)!=1:
-            for e,_,_ in propostas:pendencias[e['uid']]='Mais de um equipamento disputa o mesmo segmento. Confira o recorte.'
+        propostas=sorted(por_pipe.get(p['uid'],()),key=lambda x:(x[2],x[0]['uid']))
+        if not propostas:
             saida.append(p)
             continue
-        e,g,f=propostas[0]
-        t=e['categoria']
-        if t in DIRECIONAIS:
-            a=atributos(t,e.get('atributos_originais') or {},perfil)
-            diagnostico=(a['mb_estado']=='ATIVO' if t=='PUMP' else a['mb_ajuste']<0 or
-                         t in ('PRV','PSV','FCV') and a['mb_ajuste']==0)
-            if diagnostico:
-                pendencias[e['uid']]='O estado ou ajuste hidráulico é incompatível com o equipamento.'
-                saida.append(p)
-                continue
-        corte=p['inicio']+(p['fim']-p['inicio'])*f
-        uid=digest(['no-exportacao-equipamento',p['parte'],corte])
-        if uid in por_uid:
-            raise ValueError('A inserção de equipamento produziria nó duplicado.')
-        ponto=g.interpolate(g.length()*f).asPoint()
-        base=por_uid[p['no_a']]
-        n={**base,'uid':uid,'WNA_UID':uid,'xy':[ponto.x(),ponto.y()],'portas':[[p['parte'],corte]],
-           'natureza':'DIVISAO_EXPORTACAO_EQUIPAMENTO','original':None,'label':None,'gis_id':None,
-           'WNA_ORIG_UID':None,'WNA_ID_GIS':None,'WNA_PROCEDENCIA':'DERIVADO','WNA_SITUACAO':'DIVISAO_EXPORTACAO_EQUIPAMENTO'}
+        _,g,_=propostas[0]
+        comprimento=g.length()
+        if any((b[2]-a[2])*comprimento<=EPS for a,b in zip(propostas,propostas[1:])):
+            for e,_,_ in propostas:pendencias[e['uid']]='Mais de um equipamento disputa a mesma posição do segmento.'
+            saida.append(p)
+            continue
+        novos=[]
+        limites=[(0.,p['inicio'],p['no_a'])]
+        for e,_,f in propostas:
+            corte=p['inicio']+(p['fim']-p['inicio'])*f
+            uid=digest(['no-exportacao-equipamento',p['parte'],corte])
+            if uid in por_uid:raise ValueError('A inserção de equipamento produziria nó duplicado.')
+            ponto=g.interpolate(comprimento*f).asPoint()
+            base=por_uid[p['no_a']]
+            n={**base,'uid':uid,'WNA_UID':uid,'xy':[ponto.x(),ponto.y()],'portas':[[p['parte'],corte]],
+               'natureza':'DIVISAO_EXPORTACAO_EQUIPAMENTO','original':None,'label':None,'gis_id':None,
+               'WNA_ORIG_UID':None,'WNA_ID_GIS':None,'WNA_PROCEDENCIA':'DERIVADO','WNA_SITUACAO':'DIVISAO_EXPORTACAO_EQUIPAMENTO'}
+            novos.append((e['uid'],n))
+            limites.append((f,corte,uid))
+        limites.append((1.,p['fim'],p['no_b']))
         trechos=[]
-        for ini,fim,f0,f1,no_a,no_b in ((0,f,p['inicio'],corte,p['no_a'],uid),(f,1,corte,p['fim'],uid,p['no_b'])):
-            geom=type(g)(g.constGet().curveSubstring(ini*g.length(),fim*g.length()))
+        for (ini,f0,no_a),(fim,f1,no_b) in zip(limites,limites[1:]):
+            geom=type(g)(g.constGet().curveSubstring(ini*comprimento,fim*comprimento))
             u=digest(['segmento_gis',p['parte'],f0,f1])
             trechos.append(dict(p,uid=u,WNA_UID=u,no_a=no_a,no_b=no_b,wkb=bytes(geom.asWkb()),
                 comprimento_m=geom.length(),inicio=f0,fim=f1,segmento_anterior=p['uid'],
                 natureza='DIVISAO_EXPORTACAO_EQUIPAMENTO',WNA_PROCEDENCIA='DERIVADO'))
-        if min(r['comprimento_m'] for r in trechos)<=EPS or abs(sum(r['comprimento_m'] for r in trechos)-g.length())>EPS:
+        if min(r['comprimento_m'] for r in trechos)<=EPS or abs(sum(r['comprimento_m'] for r in trechos)-comprimento)>EPS:
             raise ValueError('A inserção não preserva o comprimento ou produz segmento degenerado.')
-        nos.append(n)
-        por_uid[uid]=n
+        for i,(equipamento,n) in enumerate(novos):
+            nos.append(n)
+            por_uid[n['uid']]=n
+            complementos[equipamento]=(n['uid'],trechos[i]['uid'],trechos[i+1]['uid'])
         substituidos[p['uid']]=trechos
-        complementos[e['uid']]=(uid,trechos[0]['uid'],trechos[1]['uid'])
         saida.extend(trechos)
     for u,estado in list(pendencias.items()):
         if isinstance(estado,tuple):

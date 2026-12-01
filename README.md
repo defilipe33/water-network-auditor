@@ -1,5 +1,7 @@
 # Water Network Auditor — GIS & WaterGEMS
 
+A **1.19.6** registra função, atividade e participação dos Pipes, associa equipamentos à rede pelo mapa e acrescenta uma prévia de materialização para microsegmentos virtuais. [Guia de preparação para o ModelBuilder](documentacao/publica/MODELBUILDER_1_19_6.md).
+
 A **1.19.5** explica buscas sem solução, permite investigar relações protegidas e testa correções localizadas antes de alterar a hipótese. [Guia de investigação e correção local](documentacao/publica/MODELBUILDER_1_19_5.md).
 
 A **1.19.4** simula alternativas de correção topológica, compara o impacto na rede e mostra a cadeia de uniões entre as portas. [Guia do simulador de conexões](documentacao/publica/MODELBUILDER_1_19_4.md).

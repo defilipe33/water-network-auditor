@@ -25,7 +25,7 @@ def validar(dados,projeto):
             or not dados.get('codigo') or dados.get('estado') not in ESTADOS):
         raise ValueError('A decisão precisa indicar a execução, o elemento e o estado.')
     if dados['estado']=='APLICADA':
-        if dados.get('operacao')=='ANEL':
+        if dados.get('operacao') in ('ANEL','MICROSEGMENTO'):
             f=dados.get('fracao')
             if not isinstance(f,(int,float)) or not isfinite(f) or not 0<f<1 or not dados.get('assinatura'):
                 raise ValueError('A correção do anel perdeu a referência ao segmento ou à posição do corte.')
@@ -82,7 +82,7 @@ def fila(foto,pendencias,registros,observacoes):
 
 def do_pacote(registros,execucao):
     return {r['elemento_uid']:r for r in registros.values() if r['topologia_uid']==execucao
-            and r.get('codigo')=='ANEL_MESMO_NO' and r['estado']!='REVERTIDA'}
+            and (r.get('codigo')=='ANEL_MESMO_NO' or r.get('operacao')=='MICROSEGMENTO') and r['estado']!='REVERTIDA'}
 
 
 def anel(pipe,nos,fracao=.5,uid_no=None):
@@ -94,6 +94,16 @@ def anel(pipe,nos,fracao=.5,uid_no=None):
     return dict(operacao='ANEL',fracao=fracao,no_intermediario=uid_no,assinatura=assinatura_pipe(pipe),
                 no_novo=n,segmentos=segmentos,nos_antes=[original],nos_depois=[original,n],
                 impacto='A divisão conserva o componente e o comprimento geométrico do Pipe.')
+
+
+def microsegmento(pipe,nos,tolerancia,limite,fracao=.5):
+    original=nos.get(pipe.get('no_a'))
+    n,trechos=planejar_anel(pipe,original,fracao,micro=(tolerancia,limite))
+    if any(dist(n['xy'],q['xy'])<=EPS for q in nos.values() if len(q.get('xy',()))==2):
+        raise ValueError('A posição do corte coincide com um nó. Escolha outra posição.')
+    return dict(operacao='MICROSEGMENTO',fracao=fracao,assinatura=assinatura_pipe(pipe),segmentos=trechos,
+                nos_antes=[original],nos_depois=[original,n],
+                impacto='A divisão preserva geometria, comprimento e o nó original nas duas pontas externas.')
 
 
 def separacao(pipe,foto,no):

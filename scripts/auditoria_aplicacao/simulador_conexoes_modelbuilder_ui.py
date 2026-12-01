@@ -115,8 +115,9 @@ class SolucoesConexoes(QDialog):
         self.usar_b=botao(faixa,'Utilizar esta proposta',lambda:resolver._acao(self.usar))
         self.investigar_b=botao(faixa,'Investigar outras possibilidades',lambda:resolver._acao(
             lambda:self.iniciar(investigar=True)))
-        if resolver.correcao._atual()[1]['codigo']=='ANEL_MESMO_NO':
-            botao(faixa,'Prévia para anel',lambda:resolver._acao(self.previa_anel))
+        if (resolver.correcao._atual()[1]['codigo']=='ANEL_MESMO_NO'
+                or resolver.pipe.get('natureza')=='DIVISAO_VIRTUAL' and resolver.pipe['no_a']==resolver.pipe['no_b']):
+            botao(faixa,'Prévia de materialização',lambda:resolver._acao(self.previa_anel))
         botao(faixa,'Voltar',self.close)
         self._acoes(None)
 
@@ -279,7 +280,8 @@ class SolucoesConexoes(QDialog):
             texto.extend('• '+p for p in pendencias[:5])
         texto.append('Próximos passos · confira a origem da união e as relações protegidas. Teste exceções locais ou posições revisadas.')
         if self.resolver.pipe.get('no_a')==self.resolver.pipe.get('no_b'):
-            texto.append('Se o Pipe for um anel geométrico, confira a prévia de materialização no assistente de correção.')
+            texto.append('Para anéis ou microsegmentos virtuais com pontas no mesmo nó, confira a prévia de materialização. '
+                         'Geometrias degeneradas ou referências não verificadas exigem revisão antes da exportação completa.')
         self.detalhe.setPlainText('\n'.join(texto))
 
     def _letras(self,ids):

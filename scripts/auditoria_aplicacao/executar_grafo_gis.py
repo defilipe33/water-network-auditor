@@ -86,6 +86,12 @@ def _distancias_origens(resultado, tubos, origens, destino, transformacoes, canc
 def executar(prep, contexto, parametros, participantes, cancelar=None, etapa=lambda *_:None, inventario=None,
              *, registrar_unioes=False):
     tubos,junctions,equipamentos,areas,avisos = inventario if inventario is not None else ler(prep,cancelar,etapa)
+    params=dict(parametros)
+    excluidos=set(params.pop('pipes_excluidos',()))
+    if excluidos:
+        if excluidos-{t['feicao'] for t in tubos}:
+            raise ValueError('Um Pipe excluído perdeu a identidade nas fontes selecionadas. Confira os dados da hipótese.')
+        tubos=[t for t in tubos if t['feicao'] not in excluidos]
     equipamentos=[dict(e,declaracoes=list(e['declaracoes'])) if 'declaracoes' in e else dict(e) for e in equipamentos]
     fontes=[f for f,_,_ in prep[0]]
     declarados=_declaracoes_existentes(fontes,tubos,equipamentos)
@@ -105,7 +111,7 @@ def executar(prep, contexto, parametros, participantes, cancelar=None, etapa=lam
         else:
             candidatas.append(r)
     resultado=construir(tubos,junctions,origens=candidatas,conexoes=[*conexoes,*ligacoes],cancelar=cancelar,
-                         etapa=etapa,registrar_unioes=registrar_unioes,**parametros)
+                         etapa=etapa,registrar_unioes=registrar_unioes,**params)
     if registrar_unioes:
         resultado['ancoras_uniao']={j['uid']:[p.x(),p.y()] for j in junctions if (p:=j['geom'].asPoint())}
     _distancias_origens(resultado,tubos,candidatas,prep[1],prep[2],cancelar)

@@ -135,7 +135,7 @@ def ler(preparacao, cancelar=None, etapa=lambda *_:None, *, cadastro=None):
                             material=atributos.get(mapeamento.get('material')),
                             setor_operacional=atributos.get(mapeamento.get('setor_operacional')),
                             extensao=[caixa.xMinimum(),caixa.yMinimum(),caixa.xMaximum(),caixa.yMaximum()])
-                if cadastro is not None:item['atributos_originais']=atributos
+                if cadastro is not None:item.update(atributos_originais=atributos,fid_origem=f.id())
                 existentes[uid] = item
                 inventario.append(item)
         if descartadas:

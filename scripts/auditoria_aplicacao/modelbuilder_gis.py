@@ -71,15 +71,18 @@ def _portas_equipamentos(previa):
 
 
 def _conferir_equipamentos(previa,pipes,nos,inventario,perfil,pendencias,tolerancia,complementos,falhas_insercao,cancelar):
+    from .gestao_modelagem import atributos_vinculados
     portas = _portas_equipamentos(previa)
     candidatos = defaultdict(list)
     incidentes=defaultdict(set)
     por_uid={p['uid']:p for p in pipes}
     por_gis=defaultdict(list)
+    por_parte=defaultdict(list)
     anexos=[]
     bloqueados=set()
     for p in pipes:
         if p.get('gis_id') is not None:por_gis[str(p['gis_id'])].append(p)
+        por_parte[p['parte']].append(p)
         for u in (p['no_a'],p['no_b']):incidentes[u].add(p['uid'])
 
     def identificar(ref,autorizados=None):
@@ -95,7 +98,9 @@ def _conferir_equipamentos(previa,pipes,nos,inventario,perfil,pendencias,toleran
         verificar_cancelamento(cancelar)
         t,u = r['categoria'],r['uid']
         n=None
-        if u in falhas_insercao:
+        if r.get('associacao_invalida'):
+            motivo=r['associacao_invalida']
+        elif u in falhas_insercao:
             motivo=falhas_insercao[u]
         elif t=='BOOSTER' and t in perfil['tipos']:
             continue
@@ -108,7 +113,12 @@ def _conferir_equipamentos(previa,pipes,nos,inventario,perfil,pendencias,toleran
             ligado={preparado[0]} if preparado else portas[u]
             g = geometria(r.get('wkb'))
             n = nos.get(next(iter(ligado))) if len(ligado)==1 else None
-            valores = _atributos(t,inventario.get(u,{}).get('atributos_originais') or {},perfil)
+            valores = atributos_vinculados(r,_atributos(t,inventario.get(u,{}).get('atributos_originais') or {},perfil))
+            if t=='REGISTRO' and (a:=r.get('associacao_modelagem')):
+                fs=[p['uid'] for p in por_parte[a['parte']] if p['original']==a['pipe_original']
+                    and p['inicio']<=a['fracao']<=p['fim']]
+                ref=a['segmento'] if a['segmento'] in fs else fs[0] if len(fs)==1 else None
+                valores['mb_pipe']=ref
             ponto=g.asPoint() if g and g.type()==0 and not g.isMultipart() else None
             xy=(ponto.x(),ponto.y()) if ponto is not None else None
             if any(valores.get(k) is None for k in PROPRIEDADES[t]):
@@ -365,12 +375,30 @@ def preparar(previa, pipes, nos, associacoes, configuracao, cancelar=None):
                 codigo='COMPOSICAO_PENDENTE',motivo='A composição não identifica uma sucção, um recalque e as bombas do pacote.',
                 solucao='Confira os componentes declarados pelos seus WNA_UIDs.'))
     quantidades=dict(Counter(r['tipo'] for r in esperado))
+    preparados_eq=set(por_equipamento)
+    ligados_eq=_portas_equipamentos(previa)
+    motivos_eq=defaultdict(list)
+    for r in pendencias:
+        if r['classe']=='EQUIPAMENTO':
+            motivos_eq[r.get('uid')].append(r['motivo'])
+    inventario_eq=[]
+    for e in previa['equipamentos']:
+        u,t=e['uid'],e['categoria']
+        associado=bool(e.get('declaracoes') or ligados_eq[u])
+        estado=('PRONTO_MODELBULDER' if u in preparados_eq else 'SOMENTE_INVENTARIO' if
+                t not in CAMADAS or t not in perfil['tipos'] else 'ASSOCIADO_PENDENTE' if associado else 'SEM_VINCULO')
+        inventario_eq.append(dict(uid=u,categoria=t,categoria_gis=e.get('categoria_gis',t),
+            id_gis=e.get('id'),label=e.get('label'),associado=associado,situacao=estado,motivos=motivos_eq[u]))
     cadastrados=Counter(r['categoria'] for r in previa['cadastro'])
+    eq_por_tipo=defaultdict(list)
+    for r in inventario_eq:eq_por_tipo[r['categoria_gis']].append(r)
     inventario_pendencias=defaultdict(set)
     for r in pendencias:
         if r['gravidade'] in ('CRITICA','AVISO','HIDRAULICA'):
             inventario_pendencias[r['tipo']].add(r.get('uid') or r['motivo'])
     cobertura=[dict(tipo=t,cadastrados=cadastrados[t],preparados=quantidades.get(t,0),
+                    associados=sum(e['associado'] for e in eq_por_tipo[t]),
+                    exportaveis=quantidades.get(t,0),
                     pendentes=len(inventario_pendencias[t]),
                     exportados=0 if configuracao.get('validar') else quantidades.get(t,0),
                     situacao='PREPARACAO_GIS' if t in PROPRIEDADES and t!='BOOSTER' else 'INVENTARIO')
@@ -379,7 +407,8 @@ def preparar(previa, pipes, nos, associacoes, configuracao, cancelar=None):
               crs=m['crs'],tolerancia_m=tol,perfil=perfil,escopo=configuracao['escopo'],origens=m.get('origens',()),
               cadastro_rev=m.get('modelo_cadastral_rev'),assinatura_topologia=m['assinatura_topologia_exportavel'],
               quantidades=quantidades,pendencias=dict(Counter(p['classe'] for p in pendencias)),
-              cobertura=cobertura,vinculos_equipamentos=vinculos,composicoes_booster=composicoes,
+              cobertura=cobertura,inventario_equipamentos=inventario_eq,
+              vinculos_equipamentos=vinculos,composicoes_booster=composicoes,
               validacao_nativa='PENDENTE_NO_WATERGEMS',
               correcoes=[{k:r.get(k) for k in ('uuid','rev','elemento_uid','estado','operacao','fracao','no_intermediario')}
                          for r in (configuracao.get('correcoes') or {}).values()],
@@ -399,8 +428,10 @@ def arquivos(pasta, esperado, pendencias, meta, csv, cancelar):
     with (pasta/'WNA_TOPOLOGIA_ESPERADA.csv').open(newline='',encoding='utf-8-sig') as arq:
         assinatura_csv=digest(list(leitor.DictReader(arq)))
     csv(pasta,'WNA_PENDENCIAS_MODELBUILDER',COLUNAS_PENDENCIA,pendencias,cancelar)
-    csv(pasta,'WNA_COBERTURA_MODELBUILDER',('tipo','cadastrados','preparados','pendentes','exportados','situacao'),
+    csv(pasta,'WNA_COBERTURA_MODELBUILDER',('tipo','cadastrados','associados','preparados','pendentes','exportaveis','exportados','situacao'),
         meta.get('cobertura',()),cancelar)
+    csv(pasta,'WNA_COBERTURA_EQUIPAMENTOS',('uid','categoria','categoria_gis','id_gis','label','associado','situacao','motivos'),
+        meta.get('inventario_equipamentos',()),cancelar)
     csv(pasta,'WNA_VINCULOS_EQUIPAMENTOS',('tipo','uid','no','montante','jusante','pipe_associado','fracao'),
         meta.get('vinculos_equipamentos',()),cancelar)
     csv(pasta,'WNA_COMPOSICOES_BOOSTER',('uid','id_gis','label','composicao','situacao'),meta.get('composicoes_booster',()),cancelar)

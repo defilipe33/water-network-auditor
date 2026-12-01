@@ -128,7 +128,7 @@ def vigentes(caminho, projeto_uid):
 def salvar_revisao(caminho, projeto_uid, tipo, dados, uid=None, esperada=None, *, referencia=None):
     if tipo not in ('ORIGEM','CONEXAO','PIPE','HIPOTESE','DECISAO','DESTINO_ZONA','CORREDOR_NOME','CONJUNTO_WG',
                     'MODELBUILDER_PERFIL','MODELBUILDER_EXPORTACAO','MODELBUILDER_CORRECAO','MODELBUILDER_DESTINO',
-                    'MODELBUILDER_VALIDACAO_CORRECAO'):
+                    'MODELBUILDER_VALIDACAO_CORRECAO','MODELBUILDER_USO_PIPES','MODELBUILDER_ASSOC_EQUIP'):
         raise ValueError('Tipo de revisão inválido.')
     dados={k:v for k,v in dados.items() if k not in ('uuid','rev','tipo','anterior','data_utc')}
     if tipo in ('ORIGEM','CONEXAO','PIPE') and dados.get('situacao') not in SITUACOES:
@@ -152,6 +152,9 @@ def salvar_revisao(caminho, projeto_uid, tipo, dados, uid=None, esperada=None, *
     if tipo=='MODELBUILDER_PERFIL':
         from .modelbuilder_gis import validar_perfil
         validar_perfil(dados)
+    if tipo in ('MODELBUILDER_USO_PIPES','MODELBUILDER_ASSOC_EQUIP'):
+        from .gestao_modelagem import validar
+        validar(dados,projeto_uid,tipo)
     if tipo=='MODELBUILDER_CORRECAO':
         from .correcao_modelbuilder import validar
         validar(dados,projeto_uid)

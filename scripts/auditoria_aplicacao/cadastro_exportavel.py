@@ -23,7 +23,8 @@ VERSAO=1
 ATIVIDADES=('ATIVO','INATIVO','A_DEFINIR')
 PIPE_CAMPOS={k:v for k,v in PIPES.items() if k not in ('bloco','corredor','continuidade')}
 PIPE_CAMPOS.update(camada='camada', procedencia='proced', situacao='situacao',
-                   participacao='particip', condicao_topologica='cond_topo', atividade='atividade')
+                   participacao='particip', condicao_topologica='cond_topo', atividade='atividade',
+                   funcao='funcao',participacao_pretendida='part_prev',uso_pipe_rev='uso_rev')
 
 
 def _condicao(foto,origens,cancelar):
@@ -107,7 +108,8 @@ def preparar(foto,inventario,*,modo_atividade='A_DEFINIR',atividades=None,contag
                  situacao=situacao,
                  participacao='INCLUIDO' if dentro else 'NAO_INCLUIDO',
                  condicao_topologica=topologia,componente=sorted({x[1] for x in alcance}) if dentro else [],
-                 atividade=atividades.get(r['original'],regra),revisao_intervencao=contexto.get('rev'))
+                 atividade=atividades.get(r['original'],regra),revisao_intervencao=contexto.get('rev'),
+                 funcao=t.get('classificacao'),fid_origem=t.get('fid_origem'),justificativa_uso='')
         if r['uid'] in identidades:raise ValueError('A prévia contém segmentos com identidade duplicada.')
         identidades.add(r['uid'])
     vinculadas={p[1] for n in no_por_uid.values() for p in n['portas'] if p[0]=='J'}
@@ -161,9 +163,16 @@ def preparar(foto,inventario,*,modo_atividade='A_DEFINIR',atividades=None,contag
 def validar_modelbuilder(previa,configuracao,*,selecoes=(),escopo=None,cancelar=None):
     from .modelbuilder_gis import preparar
     previa=_normalizar_previa(previa,cancelar)
+    selecoes=_selecoes_modelbuilder(previa,selecoes)
     pipes,nos,_,associacoes=conjuntos.preparar_exportacao(previa,selecoes,escopo=escopo,cancelar=cancelar)
     _,_,_,pendencias,meta=preparar(previa,pipes,nos,associacoes,dict(configuracao,validar=True),cancelar)
     return pendencias,meta
+
+
+def _selecoes_modelbuilder(previa,selecoes):
+    from .gestao_modelagem import selecoes_de_uso
+    ids={r.get('uuid') for r in selecoes}
+    return (*selecoes,*(r for r in selecoes_de_uso(previa) if r['uuid'] not in ids))
 
 
 def _normalizar_previa(previa,cancelar):
@@ -194,6 +203,8 @@ def exportar(previa,pasta,formato,cancelar=None,etapa=lambda *_:None,*,selecoes=
     destino=preparar_destino(Path(pasta),nome_saida or nome_pacote(m['execucao']))
     crs=osr.SpatialReference()
     if crs.SetFromUserInput(m['crs'])!=0:raise ValueError('CRS de exportação inválido.')
+    if modelbuilder and not somente_conjuntos:
+        selecoes=_selecoes_modelbuilder(previa,selecoes)
     pipes,nos,catalogo,associacoes=conjuntos.preparar_exportacao(
         previa,selecoes,somente_conjuntos=somente_conjuntos,escopo=escopo,cancelar=cancelar)
     catalogo=normalizar(catalogo,m['serializacao_pendencias'],'conjuntos')
@@ -241,7 +252,8 @@ def exportar(previa,pasta,formato,cancelar=None,etapa=lambda *_:None,*,selecoes=
         gpkg=saida/'cadastro_modelagem.gpkg'
         camadas_auxiliares={}
         eq_ids={a['elemento_uid'] for a in associacoes if a['tipo_elemento']=='EQUIPAMENTO'}
-        eq_inventario=[r for r in previa['equipamentos'] if not somente_conjuntos or r['uid'] in eq_ids]
+        eq_inventario=[dict(r,wkb=r.get('wkb_original') or r.get('wkb'),categoria=r.get('categoria_gis',r['categoria']))
+                       for r in previa['equipamentos'] if not somente_conjuntos or r['uid'] in eq_ids]
         if modelbuilder or eq_ids:
             from collections import defaultdict
             grupos=defaultdict(list)
@@ -318,8 +330,10 @@ def exportar(previa,pasta,formato,cancelar=None,etapa=lambda *_:None,*,selecoes=
                 manifesto_mb.update(atualizacao='PREVIA_EXIGE_CONFERENCIA_DO_MODELO_DESTINO',
                                     referencia_anterior=modelbuilder.get('referencia_anterior'))
             mb.arquivos(saida,esperado,pendencias,manifesto_mb,_csv,cancelar)
-            _csv(saida,'WNA_EQUIPAMENTOS_INVENTARIO',('uid','categoria','id','label','wkb','declaracoes','atributos_originais'),
-                 previa['equipamentos'],cancelar)
+            _csv(saida,'WNA_EQUIPAMENTOS_INVENTARIO',('uid','categoria','id','label','wkb','declaracoes',
+                 'associacao_modelagem','associacao_invalida','atributos_originais'),eq_inventario,cancelar)
+            _csv(saida,'WNA_DECISOES_PIPES',('uid','original','gis_id','funcao','atividade','participacao',
+                'participacao_pretendida','uso_pipe_rev','justificativa_uso'),(r for r in pipes if r.get('uso_pipe_rev')),cancelar)
             _csv(saida,'WNA_AREAS_INVENTARIO',('uid','categoria','id','label','wkb','fontes','atributos_originais'),
                  previa['areas'],cancelar)
         if formato=='ESRI Shapefile':

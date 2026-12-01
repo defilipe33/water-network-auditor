@@ -13,8 +13,12 @@ from .trabalhos_projeto import agora
 
 class HipotesesGIS:
     def _parametros(self):
-        return dict(tolerancia=self.tolerancia.value(),estrategia=self._revisao_operacional().get('estrategia','COMBINAR'),
-                    inferir_proximas=self.aproximadas.isChecked(),limite_mm=self.limite.value())
+        p=dict(tolerancia=self.tolerancia.value(),estrategia=self._revisao_operacional().get('estrategia','COMBINAR'),
+               inferir_proximas=self.aproximadas.isChecked(),limite_mm=self.limite.value())
+        h=self._hip_ativa or {}
+        if excluidos:=h.get('configuracao',{}).get('parametros',{}).get('pipes_excluidos'):
+            p['pipes_excluidos']=list(excluidos)
+        return p
 
     def _assinatura_edicao(self):
         ativos=tuple(sorted(self._selecionados()))

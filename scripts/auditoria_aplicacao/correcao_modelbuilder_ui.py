@@ -189,9 +189,12 @@ class CorrecaoTopologica(QDialog):
         self.mapa_b.setEnabled(mesma)
         self.consultar_b.setEnabled(mesma)
         self.conflitos_b.setEnabled(pode_editar and r['tipo']=='PIPE' and r.get('parte') is not None)
+        p=self.pipes.get(r['uid'])
+        modo_micro=bool(pode_editar and r.get('codigo')=='MESMO_NO_PONTAS_DISTINTAS'
+                        and p and p.get('natureza')=='DIVISAO_VIRTUAL')
         modo_anel=pode_editar and r.get('codigo')=='ANEL_MESMO_NO'
-        self.rotulo_corte.setVisible(modo_anel)
-        self.fracao.setVisible(modo_anel)
+        self.rotulo_corte.setVisible(modo_anel or modo_micro)
+        self.fracao.setVisible(modo_anel or modo_micro)
         self.meio.setVisible(modo_anel)
         self.corte_mapa.setVisible(modo_anel)
         corto=decisao.get('fracao',.5)
@@ -347,7 +350,11 @@ class CorrecaoTopologica(QDialog):
                 self._invalidar()
                 raise ValueError('A divisão proposta reutilizaria uma identidade incompatível.')
         elif r.get('codigo')=='MESMO_NO_PONTAS_DISTINTAS':
-            self.plano=motor.separacao(p,self.foto,self.nos.get(p.get('no_a')))
+            if p.get('natureza')=='DIVISAO_VIRTUAL':
+                self.plano=motor.microsegmento(p,self.nos,self.assistente.tolerancia.value(),
+                    self.assistente.previa['manifesto'].get('tolerancia_grafo_m'),self.fracao.value())
+            else:
+                self.plano=motor.separacao(p,self.foto,self.nos.get(p.get('no_a')))
         else:
             raise ValueError('Consulte a execução para restabelecer as referências ou a geometria.')
         itens=[('correcao_original',linha(p))]
