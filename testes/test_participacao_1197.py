@@ -28,10 +28,12 @@ class Participacao(unittest.TestCase):
         p['pipes']=[dict(r,participacao='INCLUIDO' if r['original'] in ('a','b') else 'NAO_INCLUIDO') for r in p['pipes']]
         perfil=dict(self.e.cfg['perfil'],decisoes_pipes={
             'b':dict(original='b',exportacao='EXCLUIR',atividade='ATIVO',nota='Revisar antes de enviar'),
-            'c':dict(original='c',exportacao='INCLUIR',atividade='INATIVO'),
+            'c':dict(original='c',exportacao=None,atividade='INATIVO'),
             'outro':dict(original='outro',exportacao='EXCLUIR')})
         ce=cm.compor(p,{('PIPE',r['uid']) for r in p['pipes']},nome='Todos os físicos',categoria='ATIVIDADE',
                     origem='MANUAL')
+        self.assertEqual(next(r for r in gm.aplicar_perfil(p,perfil['decisoes_pipes'])['pipes']
+                              if r['original']=='c')['exportacao'],'INCLUIR')
         with TemporaryDirectory() as tmp:
             caminho=cadastro.exportar(p,tmp,'GPKG',modelbuilder=dict(self.e.cfg,perfil=perfil),
                                      selecoes=[dict(ce,uuid='conjunto',rev='r')])

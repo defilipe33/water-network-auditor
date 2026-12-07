@@ -160,7 +160,7 @@ def aplicar_perfil(previa,decisoes,cancelar=None):
         correspondencias.update(u for u,_ in regras)
         atividade=next((r['atividade'] for _,r in regras if r.get('atividade')),p['atividade'])
         omissao=next((r for _,r in regras if r.get('exportacao')),regras[0][1])
-        dados.append(dict(p,atividade=atividade,exportacao=omissao.get('exportacao','INCLUIR'),
+        dados.append(dict(p,atividade=atividade,exportacao=omissao.get('exportacao') or 'INCLUIR',
                           justificativa_exportacao=omissao.get('nota',''),decisao_perfil=regras[0][0]))
     m=dict(previa['manifesto'],decisoes_exportacao_sem_correspondencia=sorted(decisoes.keys()-correspondencias))
     return dict(previa,pipes=dados,manifesto=m)
