@@ -58,9 +58,10 @@ def validar_perfil(p):
 
 def _portas_equipamentos(previa):
     portas = {tuple(porta): n['uid'] for n in previa['nos'] for porta in n.get('portas', ())}
+    editados = {e['uid'] for e in previa['equipamentos'] if e.get('associacao_modelagem')}
     resultado = defaultdict(set)
     for r in previa['operacoes']:
-        if r['tipo']=='ORIGEM' and r.get('equipamento') and r['portas']:
+        if r['tipo']=='ORIGEM' and r.get('equipamento') and r['equipamento'] not in editados and r['portas']:
             p = [portas.get(tuple(x)) for x in r['portas']]
             if all(p):
                 resultado[r['equipamento']].update(p)
@@ -80,16 +81,21 @@ def _conferir_equipamentos(previa,pipes,nos,inventario,perfil,pendencias,toleran
     por_uid={p['uid']:p for p in pipes}
     por_gis=defaultdict(list)
     por_parte=defaultdict(list)
+    derivados=defaultdict(set)
     anexos=[]
     bloqueados=set()
     for p in pipes:
         if p.get('gis_id') is not None:por_gis[str(p['gis_id'])].append(p)
         por_parte[p['parte']].append(p)
+        if p.get('segmento_anterior'):derivados[p['segmento_anterior']].add(p['uid'])
         for u in (p['no_a'],p['no_b']):incidentes[u].add(p['uid'])
 
     def identificar(ref,autorizados=None):
         if ref in por_uid:
             return ref if autorizados is None or ref in autorizados else None
+        if ref in derivados:
+            candidatos=derivados[ref] if autorizados is None else derivados[ref]&autorizados
+            return next(iter(candidatos)) if len(candidatos)==1 else None
         candidatos=por_gis.get(ref,())
         if len({p['original'] for p in candidatos})!=1:
             return None
@@ -100,7 +106,9 @@ def _conferir_equipamentos(previa,pipes,nos,inventario,perfil,pendencias,toleran
         verificar_cancelamento(cancelar)
         t,u = r['categoria'],r['uid']
         n=None
-        if r.get('associacao_invalida'):
+        if r.get('sem_associacao_modelagem'):
+            motivo='Equipamento preservado no inventário sem associação nesta hipótese de exportação.'
+        elif r.get('associacao_invalida'):
             motivo=r['associacao_invalida']
         elif u in falhas_insercao:
             motivo=falhas_insercao[u]
@@ -133,7 +141,7 @@ def _conferir_equipamentos(previa,pipes,nos,inventario,perfil,pendencias,toleran
                         or valores['mb_estado']=='ATIVO'):
                     motivo='Confira o Pipe associado, a posição cadastrada e o estado aberto ou fechado.'
                 else:
-                    anexos.append(dict(r,**valores,xy=xy,tipo_modelbuilder=t,equipamento_uid=u,ref_pipe=ref,
+                    anexos.append(dict(r,**valores,xy=xy,tipo_modelbuilder=t,equipamento_uid=u,WNA_EQUIP_UID=u,ref_pipe=ref,
                         posicao_pipe=pipe.lineLocatePoint(g)/pipe.length(),WNA_UID=u,WNA_ORIG_UID=r['feicao'],
                         WNA_ID_GIS=r.get('id'),WNA_PROCEDENCIA='GIS_ORIGINAL',WNA_SITUACAO='EQUIPAMENTO_CADASTRADO',
                         WNA_ATIVO=r.get('atividade','A_DEFINIR')))
@@ -161,10 +169,13 @@ def _conferir_equipamentos(previa,pipes,nos,inventario,perfil,pendencias,toleran
             else:
                 motivo=None
             if motivo is None:
-                candidatos[n['uid']].append(dict(n,**valores,equipamento_uid=u, tipo_modelbuilder=t,label=r.get('label'),
+                # As decisões anteriores conservam a identidade que já usavam no ModelBuilder.
+                uid_nativo=(u if (r.get('associacao_modelagem') or {}).get('estado') else n['uid'])
+                candidatos[n['uid']].append(dict(n,**valores,uid=uid_nativo,WNA_UID=uid_nativo,
+                    equipamento_uid=u,WNA_EQUIP_UID=u,tipo_modelbuilder=t,label=r.get('label'),
                     no_topologico=n['uid'],
                     WNA_ORIG_UID=r['feicao'], WNA_ID_GIS=r.get('id'), WNA_PROCEDENCIA=r.get('procedencia','GIS_ORIGINAL'),
-                    WNA_SITUACAO='EQUIPAMENTO_CADASTRADO'))
+                    WNA_SITUACAO='EQUIPAMENTO_CADASTRADO',WNA_ATIVO=r.get('atividade','A_DEFINIR')))
                 continue
         seguranca=n is not None and t in (*DIRECIONAIS,'HYDRANT','AIR_VALVE')
         if seguranca:bloqueados.add(n['uid'])
@@ -253,11 +264,20 @@ def preparar(previa, pipes, nos, associacoes, configuracao, cancelar=None):
         raise PendenciasCriticas(pendencias)
     if not pipes and not configuracao.get('validar'):
         raise ValueError('Nenhum Pipe válido no escopo. Consulte as pendências antes de exportar.')
+    anteriores_eq=defaultdict(list)
+    for r in configuracao.get('componentes_anteriores',()):
+        if r.get('orig_uid'):anteriores_eq[r['tipo'],r['orig_uid']].append(r['uid'])
+    for u,e in equipamentos.items():
+        ids=anteriores_eq[e['tipo_modelbuilder'],e['WNA_ORIG_UID']]
+        if len(ids)==1 and ids[0]==u:
+            # Na atualização, conserva a chave nodal do pacote anterior para o mesmo equipamento.
+            e.update(uid=u,WNA_UID=u)
     nodais={u:equipamentos.get(u,n) for u,n in por_no.items()}
     tipos_no={u:r.get('tipo_modelbuilder','JUNCTION') for u,r in nodais.items()}
+    uid_nodal={u:r['uid'] for u,r in nodais.items()}
     rotulos=labels.reservar(
         [dict(uid=r['uid'],tipo='PIPE',label=r.get('label'),original=r['original']) for r in pipes]+
-        [dict(uid=u,tipo=tipos_no[u],label=r.get('label'),original=r.get('WNA_ORIG_UID')) for u,r in nodais.items()]+
+        [dict(uid=r['uid'],tipo=tipos_no[u],label=r.get('label'),original=r.get('WNA_ORIG_UID')) for u,r in nodais.items()]+
         [dict(uid=r['uid'],tipo=r['tipo_modelbuilder'],label=r.get('label'),original=r.get('WNA_ORIG_UID')) for r in anexos],
         m['projeto'],m['execucao'],base=configuracao.get('base_labels'),gravar=not configuracao.get('validar'),
         prefixos=perfil.get('prefixos'),preservar=perfil.get('preservar_label',True),
@@ -324,11 +344,16 @@ def preparar(previa, pipes, nos, associacoes, configuracao, cancelar=None):
         divergencia=('EM_GRAFO_INATIVO' if p.get('participacao')=='INCLUIDO' and atividade=='INATIVO' else
                      'FORA_GRAFO_ATIVO' if p.get('participacao')=='NAO_INCLUIDO' and atividade=='ATIVO' else None)
         if divergencia:divergencias_atividade[divergencia]+=1
-        preparados.append(dict(p,**adicionais,WNA_LABEL=rotulos[p['uid']],mb_inicio=rotulos[a],mb_fim=rotulos[b],
-                              label_no_A=rotulos[a],label_no_B=rotulos[b],
+        if atividade=='ATIVO' and any(nodais[u].get('WNA_ATIVO')=='INATIVO' for u in (a,b)):
+            pendencias.append(dict(tipo='PIPE',uid=p['uid'],classe='ESCOPO',gravidade='HIDRAULICA',
+                codigo='PIPE_ATIVO_NO_INATIVO',motivo='Pipe previsto como ativo termina em equipamento previsto como inativo.',
+                solucao='Revise a atividade pretendida na alternativa do WaterGEMS.'))
+        la,lb=rotulos[uid_nodal[a]],rotulos[uid_nodal[b]]
+        preparados.append(dict(p,**adicionais,WNA_LABEL=rotulos[p['uid']],mb_inicio=la,mb_fim=lb,
+                              label_no_A=la,label_no_B=lb,
                               mb_tipo_a=tipos_no[a],mb_tipo_b=tipos_no[b],divergencia_atividade=divergencia))
         esperado.append(dict(tipo='PIPE',uid=p['uid'],label=rotulos[p['uid']],gis_id=p.get('gis_id'),orig_uid=p['original'],
-            parte=p['parte'],inicio=p['inicio'],fim=p['fim'],no_a=a,no_b=b,
+            parte=p['parte'],inicio=p['inicio'],fim=p['fim'],no_a=uid_nodal[a],no_b=uid_nodal[b],
             comprimento_geom_m=p['comprimento_m'],comprimento_hid_m=adicionais.get('mb_comp_h'),diametro_mm=p.get('diametro_mm'),
             atividade=atividade,assinatura_geometria=digest(p['wkb'].hex())))
     for k,n in divergencias_atividade.items():
@@ -372,7 +397,8 @@ def preparar(previa, pipes, nos, associacoes, configuracao, cancelar=None):
         elif u in excluidos:
             assoc.append(dict(a,situacao_participacao='EXCLUIDO_EXPORTACAO',label_previsto=None))
         else:
-            assoc.append(dict(a,tipo_elemento=tipo_por_uid[u],label_previsto=rotulos[u]))
+            eq=uid_nodal.get(u,u)
+            assoc.append(dict(a,elemento_uid=eq,tipo_elemento=tipo_por_uid[eq],label_previsto=rotulos[eq]))
     unicas={}
     for a in assoc:
         k=(a['conjunto_uid'],a['tipo_elemento'],a['elemento_uid'])
@@ -383,8 +409,8 @@ def preparar(previa, pipes, nos, associacoes, configuracao, cancelar=None):
     associacoes[:]=unicas.values()
     for r in pendencias:
         r.setdefault('gravidade','HIDRAULICA' if r['classe'] in ('ATRIBUTO','EQUIPAMENTO') else 'AVISO')
-    vinculos=[dict(tipo=e['tipo_modelbuilder'],uid=u,no=u,montante=e['ref_mont'],jusante=e['ref_jus'])
-              for u,e in equipamentos.items() if e.get('ref_jus')]
+    vinculos=[dict(tipo=e['tipo_modelbuilder'],uid=e['uid'],no=u,equipamento_uid=e['equipamento_uid'],
+                   montante=e.get('ref_mont'),jusante=e.get('ref_jus')) for u,e in equipamentos.items()]
     vinculos.extend(dict(tipo=e['tipo_modelbuilder'],uid=e['uid'],pipe_associado=e['ref_pipe'],
                          fracao=e['posicao_pipe']) for e in anexos)
     composicoes=list(composicoes_booster(previa['equipamentos'],perfil,esperado,vinculos)) if 'BOOSTER' in perfil['tipos'] else []
@@ -404,10 +430,11 @@ def preparar(previa, pipes, nos, associacoes, configuracao, cancelar=None):
     for e in previa['equipamentos']:
         u,t=e['uid'],e['categoria']
         associado=bool(e.get('declaracoes') or ligados_eq[u])
-        estado=('PRONTO_MODELBULDER' if u in preparados_eq else 'SOMENTE_INVENTARIO' if
+        estado=('PRONTO_MODELBULDER' if u in preparados_eq else 'SOMENTE_INVENTARIO' if e.get('sem_associacao_modelagem') or
                 t not in CAMADAS or t not in perfil['tipos'] else 'ASSOCIADO_PENDENTE' if associado else 'SEM_VINCULO')
         inventario_eq.append(dict(uid=u,categoria=t,categoria_gis=e.get('categoria_gis',t),
-            id_gis=e.get('id'),label=e.get('label'),associado=associado,situacao=estado,motivos=motivos_eq[u]))
+            id_gis=e.get('id'),label=e.get('label'),associado=associado,situacao=estado,motivos=motivos_eq[u],
+            estado_associacao=e.get('estado_associacao'),atividade=e.get('atividade')))
     cadastrados=Counter(r['categoria'] for r in previa['cadastro'])
     eq_por_tipo=defaultdict(list)
     for r in inventario_eq:eq_por_tipo[r['categoria_gis']].append(r)
@@ -455,9 +482,10 @@ def arquivos(pasta, esperado, pendencias, meta, csv, cancelar):
     csv(pasta,'WNA_PIPES_OMITIDOS',CAMPOS_OMISSAO,meta.get('omissoes_perfil',()),cancelar)
     csv(pasta,'WNA_COBERTURA_MODELBUILDER',('tipo','cadastrados','associados','preparados','pendentes','exportaveis','exportados','situacao'),
         meta.get('cobertura',()),cancelar)
-    csv(pasta,'WNA_COBERTURA_EQUIPAMENTOS',('uid','categoria','categoria_gis','id_gis','label','associado','situacao','motivos'),
+    csv(pasta,'WNA_COBERTURA_EQUIPAMENTOS',('uid','categoria','categoria_gis','id_gis','label','associado','situacao','motivos',
+        'estado_associacao','atividade'),
         meta.get('inventario_equipamentos',()),cancelar)
-    csv(pasta,'WNA_VINCULOS_EQUIPAMENTOS',('tipo','uid','no','montante','jusante','pipe_associado','fracao'),
+    csv(pasta,'WNA_VINCULOS_EQUIPAMENTOS',('tipo','uid','no','equipamento_uid','montante','jusante','pipe_associado','fracao'),
         meta.get('vinculos_equipamentos',()),cancelar)
     csv(pasta,'WNA_COMPOSICOES_BOOSTER',('uid','id_gis','label','composicao','situacao'),meta.get('composicoes_booster',()),cancelar)
     csv(pasta,'MODELO_CONFERENCIA_WATERGEMS',COLUNAS_EVIDENCIA,(),cancelar)

@@ -64,7 +64,8 @@ class EditarComplemento(QDialog):
         if tipo=='ORIGEM':
             for e in equipamentos:
                 self.equipamento.addItem(_nome(e),e['uid'])
-            self.equipamento.setCurrentIndex(max(0,self.equipamento.findData(self.anterior.get('equipamento'))))
+            self.equipamento.setCurrentIndex(max(0,self.equipamento.findData(
+                self.anterior.get('equipamento') or (ponto or {}).get('equipamento'))))
             f.addRow('Origem cadastrada',self.equipamento)
             f.addRow('Categoria complementar',self.categoria)
             selecionar_origem=QPushButton('Selecionar origem no mapa')
@@ -94,7 +95,6 @@ class EditarComplemento(QDialog):
         self.disponiveis=QListWidget()
         if tipo=='CONEXAO' or not candidato:
             selecionar_tubos=QPushButton('Selecionar tubulações no mapa')
-            selecionar_tubos.setObjectName('Principal')
             acao_disponivel(selecionar_tubos,'' if self.tubos else 'Nenhuma tubulação está disponível no escopo.',
                             'Clique nos pontos de conexão. Botão direito conclui e Esc restaura os pontos anteriores.')
             selecionar_tubos.clicked.connect(self.escolher_tubos.emit)

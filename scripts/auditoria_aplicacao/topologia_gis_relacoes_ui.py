@@ -7,6 +7,7 @@ import sqlite3
 from qgis.PyQt.QtWidgets import QAbstractItemView, QComboBox, QDialog, QHBoxLayout, QInputDialog, QLineEdit, QMessageBox, QVBoxLayout
 
 from . import persistencia_grafo_gis as pg
+from .procedencia_conexoes import ROTULOS as PROCEDENCIAS, nome_conexao, procedencia
 from .mapa_topologia_gis import pontos_portas
 from .tabelas_topologia_gis import ACOMPANHAMENTO, TabelaRelacoes
 from .modelo_gis_ui import aviso, botao, expansivel
@@ -42,7 +43,7 @@ class RelacoesGIS(RevisaoSequencialGIS,DuplicatasConexoesUI,MarcacaoConexoesGIS)
         self.conexoes_lista = TabelaRelacoes()
         self.conexoes_lista.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.conexoes_lista.colunas(('Aplicar na hipótese','Nome / ID da conexão','Categoria','Interpretação',
-                                    'Acompanhamento','Pontos de conexão','Revisão','Situação na execução'))
+                                    'Acompanhamento','Pontos de conexão','Revisão','Situação na execução','Procedência'))
         self.conexoes_lista.horizontalHeader().setSortIndicator(1,Qt.AscendingOrder)
         self.conexoes_lista.setColumnWidth(1,200)
         self.conexoes_lista.setMaximumHeight(200)
@@ -70,9 +71,7 @@ class RelacoesGIS(RevisaoSequencialGIS,DuplicatasConexoesUI,MarcacaoConexoesGIS)
         self.montar_revisao_sequencial(secao)
         secao.addWidget(aviso('Use uma conexão direta para declarar uma ligação entre Pipes existentes. '
                              'Crie uma tubulação de interligação para acrescentar um traçado físico complementar.'))
-        self.adicionar_conexao_b = botao(secao,'Nova conexão pelo mapa',lambda:self.editar('CONEXAO',iniciar_mapa=True))
-        self.adicionar_conexao_b.setObjectName('Principal')
-        botao(secao,'Adicionar conexão entre tubulações…',lambda:self.editar('CONEXAO'))
+        self.adicionar_conexao_b = botao(secao,'Adicionar conexão entre tubulações…',lambda:self.editar('CONEXAO'))
         botao(secao,'Criar tubulação de interligação…',self.abrir_editor_proposta)
 
     def _categoria_conexao(self, r):
@@ -113,15 +112,17 @@ class RelacoesGIS(RevisaoSequencialGIS,DuplicatasConexoesUI,MarcacaoConexoesGIS)
             if categoria not in TIPOS_CONEXAO:categoria='INCONSISTENTE'
             contagens[categoria] += 1
             relacao = 'uuid' in r
-            titulo = r.get('nome') or uid.split(':')[-1][:10]
+            origem = procedencia(r)
+            titulo = nome_conexao(r,uid.split(':')[-1][:10])
             if r.get('excluido'):titulo += ' · excluída'
             if r.get('substituida_por'):titulo += ' · substituída'
             interpretacao = pg.DECISOES.get(r.get('decisao'),'Candidata' if not relacao else '—')
             estado = evidencia.estado(r)[0] if relacao else None
             item = tabela.inserir(('',titulo,TIPOS_CONEXAO[categoria],interpretacao,
                     ACOMPANHAMENTO.get(r.get('acompanhamento'),'Pendente'),len(r.get('portas',())),
-                    r.get('rev','')[:8],ESTADOS_EXECUCAO.get(estado,'Candidata')),uid)
+                    r.get('rev','')[:8],ESTADOS_EXECUCAO.get(estado,'Candidata'),PROCEDENCIAS[origem]),uid)
             item.setData(Qt.UserRole+1,categoria)
+            item.setData(Qt.UserRole+3,origem)
             item.setToolTip('Aplica a interpretação registrada na hipótese. Sem conexão mantém o veredito de separação.')
             if relacao:
                 item.setCheckState(Qt.Checked if uid in marcados else Qt.Unchecked)
@@ -143,6 +144,8 @@ class RelacoesGIS(RevisaoSequencialGIS,DuplicatasConexoesUI,MarcacaoConexoesGIS)
         self.filtro_conexoes.addItem(f'Todas as conexões ({len(linhas)})',None)
         for chave,nome in TIPOS_CONEXAO.items():
             self.filtro_conexoes.addItem(f'{nome} ({contagens[chave]})',chave)
+        usuarios=sum(r['tipo']=='CONEXAO' and procedencia(r)=='USUARIO' for _,r in linhas)
+        self.filtro_conexoes.addItem(f'Conexões propostas pelo usuário ({usuarios})','ORIGEM_USUARIO')
         self.filtro_conexoes.setCurrentIndex(max(0,self.filtro_conexoes.findData(filtro)))
         self.filtro_conexoes.blockSignals(False)
         self.filtrar_conexoes()
@@ -155,6 +158,9 @@ class RelacoesGIS(RevisaoSequencialGIS,DuplicatasConexoesUI,MarcacaoConexoesGIS)
     def _linhas_filtradas_conexoes(self):
         tabela=self.conexoes_lista
         filtro=self.filtro_conexoes.currentData()
+        if filtro=='ORIGEM_USUARIO':
+            return [i for i in range(tabela.count()) if tabela.item(i).data(Qt.UserRole+3)=='USUARIO'
+                    and (r:=self._conexao_da_linha(i)) and r['tipo']=='CONEXAO']
         return [i for i in range(tabela.count()) if not filtro or tabela.item(i).data(Qt.UserRole+1)==filtro]
 
     def filtrar_conexoes(self, delta=None):
@@ -221,8 +227,8 @@ class RelacoesGIS(RevisaoSequencialGIS,DuplicatasConexoesUI,MarcacaoConexoesGIS)
         self.revisar_conexao_b.setEnabled(bool(r))
 
     def _texto_conexao(self,r):
-        textos = [f"{r.get('nome') or (r.get('uuid') or r['uid'])[:10]} · "
-                  +TIPOS_CONEXAO.get(self._categoria_conexao(r),'Conexão')]
+        textos = [f"{nome_conexao(r)} · {TIPOS_CONEXAO.get(self._categoria_conexao(r),'Conexão')}"
+                  f" · Procedência: {PROCEDENCIAS[procedencia(r)]}"]
         for uid,pos in r.get('portas',()):
             t = getattr(self,'tubos',{}).get(uid,{})
             identificador=t.get('id')
@@ -585,7 +591,7 @@ class RelacoesGIS(RevisaoSequencialGIS,DuplicatasConexoesUI,MarcacaoConexoesGIS)
     def _rotulo_relacao_mapa(self,r,nome=None):
         portas=' ↔ '.join(f'{self._rotulo_tubo(u)} @ {p:.3%}' for u,p in r.get('portas',()))
         uid=r.get('uuid') or r.get('uid','')
-        titulo=nome or r.get('nome') or TIPOS_CONEXAO.get(self._categoria_conexao(r),'Conexão')
+        titulo=nome_conexao(r,nome or TIPOS_CONEXAO.get(self._categoria_conexao(r),'Conexão'))
         return f'{titulo} · {uid[:10]}'+(f' · {portas}' if portas else '')
 
     def abrir_conexao_da_candidata(self,r,revisar=False):

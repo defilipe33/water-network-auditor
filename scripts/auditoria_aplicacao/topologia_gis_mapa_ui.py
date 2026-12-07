@@ -206,7 +206,7 @@ class MapaGIS:
             if not existe():sair(False);return
             g,tol=self._clique_metricas(p,crs)
             rs=indice.consultar(g,tol)
-            escolha=escolher(self,rs,lambda r:_nome(r[2]))
+            escolha=escolher(self,rs,lambda r:_nome(r[2]),canvas=self.app.iface.mapCanvas(),crs=crs)
             if escolha is None:
                 self.status.setText('Clique mais perto de uma feição do escopo. Botão direito conclui e Esc cancela.')
                 return

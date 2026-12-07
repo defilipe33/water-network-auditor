@@ -7,11 +7,12 @@ import sqlite3
 from qgis.PyQt import sip
 from qgis.PyQt.QtCore import QItemSelection, QItemSelectionModel, Qt
 from qgis.PyQt.QtWidgets import (QAbstractItemView,QCheckBox,QComboBox,QDialog,QDoubleSpinBox,QHBoxLayout,
-    QInputDialog,QLineEdit,QMessageBox,QVBoxLayout)
+    QInputDialog,QLineEdit,QMenu,QMessageBox,QVBoxLayout)
 from qgis.core import QgsGeometry,QgsPointXY
 
 from . import gestao_modelagem as gm
 from . import persistencia_grafo_gis as pg
+from . import sugestoes_equipamentos as sug
 from .investigacao_gis import geometria
 from .captura_modelagem_ui import capturar
 from .modelo_gis import identificar,revisoes
@@ -71,8 +72,12 @@ class EdicaoModelagem(QDialog):
 
     def salvar_registro(self,itens):
         d=dict(projeto_uid=self.projeto,escopo=self.contexto,itens=itens)
+        referencia=(self.revisao['uuid'],self.revisao['rev']) if self.revisao and not self.local else None
+        if self.tipo==gm.EQUIPAMENTOS:
+            if referencia:d['heranca']=list(referencia)
+            elif self.local.get('heranca'):d['heranca']=self.local['heranca']
         pg.salvar_revisao(self.pagina._complementos(True),self.projeto,self.tipo,d,self.uid,self.local.get('rev'),
-            referencia=(self.revisao['uuid'],self.revisao['rev']) if self.revisao and not self.local else None)
+            referencia=referencia)
         self.atualizar_revisao()
         self.assistente.invalidar_validacao()
 
@@ -122,7 +127,7 @@ class UsoPipes(EdicaoModelagem):
         self.segmento.toggled.connect(self.atualizar)
         faixa=QHBoxLayout()
         v.addLayout(faixa)
-        botao(faixa,'Selecionar tubulações no mapa',lambda:self.acao(self.mapa)).setObjectName('Principal')
+        botao(faixa,'Selecionar tubulações no mapa',lambda:self.acao(self.mapa))
         botao(faixa,'Selecionar por retângulo',lambda:self.acao(lambda:self.mapa(retangulo=True)))
         botao(faixa,'Adicionar seleção QGIS',lambda:self.acao(self.selecao_qgis))
         botao(faixa,'Adicionar pelo filtro',lambda:self.acao(self.filtrar))
@@ -510,34 +515,58 @@ class UsoPipes(EdicaoModelagem):
 class AssociarEquipamentos(EdicaoModelagem):
     ESTADOS={'PRONTO_MODELBULDER':'Pronto para ModelBuilder','ASSOCIADO_PENDENTE':'Associado, revisar pendências',
              'SEM_VINCULO':'Sem vínculo topológico','SOMENTE_INVENTARIO':'Somente inventário'}
+    DECISOES={'SUGERIDA':'Sugerida','CONFIRMADA':'Confirmada','ALTERADA_MANUALMENTE':'Alterada manualmente',
+              'ASSOCIACAO_REJEITADA':'Não associar','PENDENTE':'Pendente',sug.INVALIDADA:'Fonte alterada · revisar'}
+    POSICOES={'NO_COMUM':'Nó comum','TERMINAL':'Nó terminal','INTERIOR':'Interior do Pipe',
+              'PROJECAO':'Projeção próxima','AMBIGUA':'Ambígua'}
 
     def __init__(self,assistente,uid=None):
         super().__init__(assistente,gm.EQUIPAMENTOS,'Associar equipamento à rede')
         self.equipamentos={r['uid']:r for r in assistente.previa['equipamentos']}
         self.pipes={p['uid']:p for p in assistente.previa['pipes']}
+        self.partes={p['parte'] for p in self.pipes.values()}
+        self.chaves_fonte=sug.chaves_unicas(self.equipamentos.values())
+        m=assistente.previa['manifesto']
+        self.execucao=m['execucao']
+        self.assinatura_busca=sug.assinatura_busca(assistente.previa)
+        self.uid_sugestoes=gm.identidade(self.projeto,self.contexto,sug.TIPO)
+        self.revisao_sugestoes=self._ler_sugestoes()
+        self.raios=dict(self.revisao_sugestoes.get('raios',{'*':sug.RAIO_PADRAO}))
         self.uid_eq=uid if uid in self.equipamentos else None
         self.uid_pipe=None
         self.plano=None
         self.composicao=None
         self.linhas=[]
+        self.pagina_lista=0
         v=self.v
         self.cobertura=aviso()
         v.addWidget(self.cobertura)
         self.filtro=QLineEdit()
         self.filtro.setPlaceholderText('Filtrar equipamentos por tipo, Label, ID GIS ou UID')
-        self.filtro.textChanged.connect(self.atualizar_tabela)
+        self.filtro.textChanged.connect(self._filtrar)
         v.addWidget(self.filtro)
+        busca=QHBoxLayout()
+        v.addLayout(busca)
+        botao(busca,'Sugerir associações',lambda:self.acao(self.buscar))
+        botao(busca,'Raio por tipo…',lambda:self.acao(self.editar_raio))
+        botao(busca,'Confirmar elegíveis em lote…',lambda:self.acao(self.confirmar_lote))
         self.tabela=TabelaGIS()
-        self.tabela.colunas(('Categoria GIS','Equipamento','ID GIS','UID','Associação','ModelBuilder','Motivo'))
+        self.tabela.colunas(('Equipamento','Categoria GIS','Camada','ID GIS','Pipes sugeridos','Distância (m)',
+                             'Posição','Orientação','Confiança','Decisão','Revisão','ModelBuilder','Justificativa'))
         self.tabela.itemSelectionChanged.connect(self._selecionar)
         self.tabela.cellDoubleClicked.connect(lambda *_:self.acao(self.destacar))
+        self.tabela.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tabela.customContextMenuRequested.connect(self.menu)
         v.addWidget(self.tabela,1)
         acoes=QHBoxLayout()
         v.addLayout(acoes)
+        botao(acoes,'‹',lambda:self._paginar(-1)).setToolTip('Página anterior')
+        botao(acoes,'›',lambda:self._paginar(1)).setToolTip('Próxima página')
         botao(acoes,'Equipamento no mapa',lambda:self.acao(self.equipamento_mapa))
         botao(acoes,'Selecionar tubulação no mapa',lambda:self.acao(self.pipe_mapa))
         botao(acoes,'Pesquisar Pipe…',lambda:self.acao(self.pipe_lista))
         botao(acoes,'Ajustar posição no mapa',lambda:self.acao(lambda:self.pipe_mapa(True)))
+        botao(acoes,'Ver candidatas…',lambda:self.acao(self.escolher_candidata))
         f=formulario(v)
         self.alvo=aviso('Selecione o equipamento e o Pipe.')
         f.addRow('Referências',self.alvo)
@@ -549,12 +578,14 @@ class AssociarEquipamentos(EdicaoModelagem):
         self.montante=_combo(((None,'Escolher entrada'),))
         self.jusante=_combo(((None,'Escolher saída'),))
         self.nota=QLineEdit()
+        self.atividade=_combo((a,ROTULOS_USO[a]) for a in gm.ATIVIDADES)
         self.incluir_modelbuilder=QCheckBox('Incluir o tipo no perfil atual do pacote')
         f.addRow('Tipo hidráulico',self.hidraulico)
         f.addRow('Posição no segmento · 0 a 1',self.fracao)
         f.addRow('Montante / sucção',self.montante)
         f.addRow('Jusante / recalque',self.jusante)
         f.addRow('Justificativa',self.nota)
+        f.addRow('Atividade pretendida',self.atividade)
         f.addRow(self.incluir_modelbuilder)
         self.hidraulico.currentIndexChanged.connect(self._invalidar)
         self.hidraulico.currentIndexChanged.connect(self._tipo_mudou)
@@ -562,13 +593,15 @@ class AssociarEquipamentos(EdicaoModelagem):
         self.montante.currentIndexChanged.connect(self._invalidar)
         self.jusante.currentIndexChanged.connect(self._invalidar)
         self.nota.textChanged.connect(self._invalidar)
+        self.atividade.currentIndexChanged.connect(self._invalidar)
         faixa=QHBoxLayout()
         v.addLayout(faixa)
         botao(faixa,'Composição do booster…',lambda:self.acao(self.editar_composicao))
         botao(faixa,'Pré-visualizar',lambda:self.acao(self.prever))
         self.gravar_b=botao(faixa,'Confirmar associação',lambda:self.acao(self.gravar))
         self.gravar_b.setEnabled(False)
-        botao(faixa,'Remover associação',lambda:self.acao(self.remover))
+        botao(faixa,'Não associar',lambda:self.acao(lambda:self.sem_associacao('ASSOCIACAO_REJEITADA')))
+        botao(faixa,'Manter pendente',lambda:self.acao(lambda:self.sem_associacao('PENDENTE')))
         botao(faixa,'Reverter',lambda:self.acao(lambda:self.remover(True)))
         botao(faixa,'Revalidar',lambda:self.acao(self.assistente.validar))
         v.addWidget(self.status)
@@ -580,24 +613,159 @@ class AssociarEquipamentos(EdicaoModelagem):
         dados=(self.assistente._validado or ('',{}))[1]
         estado={r['uid']:r for r in dados.get('inventario_equipamentos',())}
         c=Counter(r['situacao'] for r in estado.values())
-        self.cobertura.setText(f"{len(self.equipamentos)} cadastrados · {len(self.itens)} decisões registradas · "
+        sugestoes=self._sugestoes()
+        atuais=self._decisoes()
+        total_sug=sum(r['estado']=='SUGERIDA' and u not in atuais for u,r in sugestoes.items())
+        self.cobertura.setText(f"{len(self.equipamentos)} cadastrados · {len(atuais)} decisões · {total_sug} sugestões · "
             +(' · '.join(f'{self.ESTADOS[k]} {q}' for k,q in sorted(c.items())) if c else 'Use Revalidar para conferir a cobertura.'))
         termo=self.filtro.text().casefold().strip()
         itens=[u for u,r in self.equipamentos.items() if not termo or any(
-            termo in str(r.get(k) or '').casefold() for k in ('uid','categoria','id','label'))]
-        self.linhas=sorted(itens,key=lambda u:(self.equipamentos[u]['categoria'],gm.nome(self.equipamentos[u]),u))[:500]
+            termo in str(r.get(k) or '').casefold() for k in ('uid','categoria','id','label','camada'))]
+        self.pagina_lista=min(self.pagina_lista,max(0,(len(itens)-1)//200))
+        inicio=self.pagina_lista*200
+        self.linhas=sorted(itens,key=lambda u:(self.equipamentos[u]['categoria'],gm.nome(self.equipamentos[u]),u))[inicio:inicio+200]
         self.tabela.blockSignals(True)
         try:
             self.tabela.limpar()
             for u in self.linhas:
                 e=self.equipamentos[u]
                 r=estado.get(u,{})
-                self.tabela.inserir((e['categoria'],gm.nome(e),e.get('id'),u,
-                    'Manual' if u in self.itens else 'Cadastral' if e.get('declaracoes') else 'Pendente',
-                    self.ESTADOS.get(r.get('situacao'),'A validar'),'; '.join(r.get('motivos',()))))
+                s=sugestoes.get(u,{})
+                d=atuais.get(u,{})
+                candidatos=s.get('candidatos',())
+                ids=([d['segmento']] if d.get('segmento') else
+                     s.get('incidentes') or [x['segmento'] for x in candidatos])
+                nomes=', '.join(gm.nome(self.pipes[p]) for p in ids if p in self.pipes)
+                orientacao=' → '.join(self._nome_lado(d[k]) for k in ('montante','jusante') if d.get(k))
+                situacao=r.get('estado_associacao') or d.get('estado','ALTERADA_MANUALMENTE' if d else s.get('estado','PENDENTE'))
+                motivo=d.get('nota') or (s.get('motivo') if not d else None) or '; '.join(r.get('motivos',()))
+                revisao=self.rev_decisoes.get(d.get('equipamento')) if d else self.revisao_sugestoes.get('rev') if s else None
+                self.tabela.inserir((gm.nome(e),e['categoria'],e.get('camada'),e.get('id'),nomes,
+                    d.get('deslocamento_m',candidatos[0]['distancia_m'] if candidatos else None),
+                    self.POSICOES.get(s.get('tipo')),orientacao or 'A definir' if e['categoria'] in gm.DIRECIONAIS else orientacao,
+                    s.get('confianca','').capitalize(),self.DECISOES[situacao],
+                    revisao[:8] if revisao else None,self.ESTADOS.get(r.get('situacao'),'A validar'),motivo))
             if self.uid_eq in self.linhas:self.tabela.selectRow(self.linhas.index(self.uid_eq))
         finally:self.tabela.blockSignals(False)
-        self.status.setText(f'{len(self.linhas)} de {len(itens)} equipamentos no filtro.')
+        self.status.setText(f'{len(self.linhas)} de {len(itens)} equipamentos no filtro · página {self.pagina_lista+1}.')
+
+    def _filtrar(self,*_):
+        self.pagina_lista=0
+        self.atualizar_tabela()
+
+    def _paginar(self,delta):
+        self.pagina_lista=max(0,self.pagina_lista+delta)
+        self.atualizar_tabela()
+
+    def _ler_sugestoes(self):
+        rs=pg.revisoes(self.pagina._complementos(),self.projeto,self.uid_sugestoes,tipo=sug.TIPO)
+        return rs[-1] if rs else {}
+
+    def atualizar_revisao(self):
+        super().atualizar_revisao()
+        self.rev_decisoes={}
+        if not self.revisao:return
+        rs=self._historico_decisoes()
+        atual=self.revisao['itens']
+        self.rev_decisoes=dict.fromkeys(atual,self.revisao['rev'])
+        anteriores=dict(atual)
+        for r in reversed(rs[:-1]):
+            for u in list(anteriores):
+                if r['itens'].get(u)==anteriores[u]:self.rev_decisoes[u]=r['rev']
+                else:anteriores.pop(u)
+            if not anteriores:break
+
+    def _historico_decisoes(self):
+        caminho=self.pagina._complementos()
+        rs=pg.revisoes(caminho,self.projeto,self.revisao['uuid'],tipo=self.tipo)
+        if h:=self.revisao.get('heranca'):
+            pais=pg.revisoes(caminho,self.projeto,h[0],tipo=self.tipo)
+            i=next((i for i,r in enumerate(pais) if r['rev']==h[1]),None)
+            if i is not None:rs=pais[:i+1]+rs
+        return rs
+
+    def _sugestoes(self):
+        r=self.revisao_sugestoes
+        return r['itens'] if r.get('assinatura')==self.assinatura_busca else {}
+
+    def _decisoes(self):
+        rs=sug.decisoes_por_equipamento(self.equipamentos.values(),self.itens)
+        for u,r in rs.items():
+            if ((r.get('assinatura_equipamento') and
+                 r['assinatura_equipamento']!=sug.assinatura_geometria(self.equipamentos[u])) or
+                (r.get('parte') and r['parte'] not in self.partes)):
+                rs[u]=dict(r,estado=sug.INVALIDADA)
+        return rs
+
+    def _nome_lado(self,u):
+        return gm.nome(self.pipes[u]) if u in self.pipes else u
+
+    def editar_raio(self):
+        tipos={'*':'Raio padrão',**{t:ROTULOS_EQUIPAMENTO.get(t,t) for t in gm.TIPOS_EQ}}
+        nome,ok=QInputDialog.getItem(self,'Raio de busca de equipamentos','Tipo',list(tipos.values()),0,False)
+        if not ok:return
+        t=next(k for k,v in tipos.items() if v==nome)
+        titulo='Raio em metros' if t=='*' else 'Raio em metros (0 usa o padrão)'
+        raio,ok=QInputDialog.getDouble(self,'Raio de busca de equipamentos',titulo,
+            self.raios.get(t,sug.RAIO_PADRAO if t=='*' else 0.),.001 if t=='*' else 0.,10000.,3)
+        if ok:
+            if raio:self.raios[t]=raio
+            else:self.raios.pop(t,None)
+            self.status.setText('Raio ajustado. Use Sugerir associações para atualizar a busca.')
+
+    def buscar(self):
+        raios=dict(self.raios)
+        previa=self.assistente.previa
+        anterior=self.revisao_sugestoes.get('rev')
+        itens=dict(self.itens)
+        def pronto(resultados):
+            if sip.isdeleted(self):return
+            def gravar():
+                dados=dict(projeto_uid=self.projeto,escopo=self.contexto,execucao=self.execucao,
+                    crs=previa['manifesto']['crs'],raios=raios,itens=resultados,assinatura=self.assinatura_busca)
+                self.revisao_sugestoes=pg.salvar_revisao(self.pagina._complementos(True),self.projeto,sug.TIPO,
+                    dados,self.uid_sugestoes,anterior)
+                self.atualizar_tabela()
+                if self.uid_eq:self.editar(self.uid_eq)
+            # tarefa() encerra a atividade após executar o callback de resultado.
+            try:
+                if self.pagina.foto is self.assistente.foto and self.pagina._projeto()['uuid']==self.projeto:gravar()
+            except (ValueError,OSError,RuntimeError,sqlite3.Error) as erro:
+                self.status.setText(str(erro))
+        self.pagina.tarefa('Buscar associações de equipamentos',
+            lambda parar,_:sug.analisar(previa,raios,itens,parar),pronto)
+
+    def confirmar_lote(self):
+        if self.raios!=self.revisao_sugestoes.get('raios'):
+            raise ValueError('Atualize a busca com os raios escolhidos antes de confirmar em lote.')
+        atuais=self._decisoes()
+        planos={u:dict(r['plano'],estado='CONFIRMADA',atividade=self.equipamentos[u].get('atividade','A_DEFINIR'),
+                assinatura_equipamento=r['assinatura_equipamento'],
+                assinatura_pipe=sug.assinatura_pipe(self.pipes[r['plano']['segmento']]),
+                sugestao_rev=self.revisao_sugestoes['rev'])
+                for u,r in self._sugestoes().items() if r.get('lote') and u not in atuais}
+        if not planos:raise ValueError('Não há sugestões inequívocas elegíveis para confirmar em lote.')
+        if QMessageBox.question(self,'Confirmar associações em lote',
+                f'Confirmar {len(planos)} associações geométricas em toda a análise? '
+                'Revise no mapa as situações que precisam de interpretação.',QMessageBox.Yes|QMessageBox.Cancel)!=QMessageBox.Yes:
+            return
+        self.salvar_registro(dict(self.itens,**planos))
+        self.atualizar_tabela()
+        if self.uid_eq:self.editar(self.uid_eq)
+        self.assistente.validar()
+
+    def menu(self,ponto):
+        linha=self.tabela.rowAt(ponto.y())
+        if linha<0:return
+        self.tabela.selectRow(linha)
+        m=QMenu(self)
+        for rotulo,fn in [('Destacar no mapa',self.destacar),('Escolher posição sugerida…',self.escolher_candidata),
+                          ('Selecionar outro Pipe no mapa',self.pipe_mapa),('Inverter orientação',self.inverter),
+                          ('Não associar nesta hipótese',lambda:self.sem_associacao('ASSOCIACAO_REJEITADA')),
+                          ('Reverter decisão',lambda:self.remover(True))]:
+            m.addAction(rotulo,lambda _=False,f=fn:self.acao(f))
+        m.exec_(self.tabela.viewport().mapToGlobal(ponto))
+        m.deleteLater()
 
     def _selecionar(self):
         if 0<=self.tabela.currentRow()<len(self.linhas):
@@ -608,14 +776,18 @@ class AssociarEquipamentos(EdicaoModelagem):
         self.uid_pipe=None
         self.composicao=None
         e=self.equipamentos[u]
-        d=self.itens.get(u,{})
+        d=self._decisoes().get(u,{})
         tipo=d.get('hidraulico',e['categoria'])
         self.hidraulico.setCurrentIndex(self.hidraulico.findData(tipo if tipo in gm.TIPOS_EQ else 'INVENTARIO'))
         self._tipo_mudou()
         self.nota.setText(d.get('nota',''))
+        self.atividade.setCurrentIndex(max(0,self.atividade.findData(d.get('atividade',e.get('atividade')))))
         self.composicao=d.get('composicao')
+        if not d:
+            d=self._sugestoes().get(u,{}).get('plano',{})
+        if d.get('estado')==sug.INVALIDADA:d={}
         if (alvo:=self.pipes.get(d.get('segmento'))) is None and d:
-            candidatos=[p for p in self.pipes.values() if p['parte']==d['parte'] and p['inicio']<=d['fracao']<=p['fim']]
+            candidatos=[p for p in self.pipes.values() if p['parte']==d.get('parte') and p['inicio']<=d['fracao']<=p['fim']]
             alvo=candidatos[0] if len(candidatos)==1 else None
         if alvo:
             self.uid_pipe=alvo['uid']
@@ -631,8 +803,33 @@ class AssociarEquipamentos(EdicaoModelagem):
     def equipamento_mapa(self):
         def escolher_eq(e,_):
             self.editar(e['uid'])
+            if self.filtro.text():self.filtro.clear()
+            ordenados=sorted(self.equipamentos,key=lambda u:(self.equipamentos[u]['categoria'],gm.nome(self.equipamentos[u]),u))
+            self.pagina_lista=ordenados.index(e['uid'])//200
             self.atualizar_tabela()
         self.escolher_mapa(self.equipamentos.values(),escolher_eq)
+
+    def escolher_candidata(self):
+        r=self._sugestoes().get(self.uid_eq,{})
+        from .mapa_topologia_gis import escolher
+        opcoes=[(c['distancia_m'],c['segmento'],self.pipes[c['segmento']],linha(self.pipes[c['segmento']]))
+                for c in r.get('candidatos',()) if c['segmento'] in self.pipes]
+        if not opcoes:raise ValueError('Nenhuma posição está disponível na busca atual. Use o mapa para associar.')
+        self.hide()
+        try:
+            escolha=escolher(self,opcoes,lambda v:self._rotulo_mapa(v[2]),
+                            canvas=self.pagina.app.iface.mapCanvas(),crs=self.pagina.crs_foto)
+        finally:
+            self.show();self.raise_()
+        if escolha:
+            c=next(c for c in r['candidatos'] if c['segmento']==escolha[1])
+            self.adotar_pipe(c['segmento'],QgsGeometry.fromPointXY(QgsPointXY(*c['xy'])))
+
+    def inverter(self):
+        mont,jus=self.montante.currentData(),self.jusante.currentData()
+        if not mont or not jus or mont==jus:raise ValueError('Escolha os dois lados antes de inverter.')
+        self.montante.setCurrentIndex(self.montante.findData(jus))
+        self.jusante.setCurrentIndex(self.jusante.findData(mont))
 
     def pipe_mapa(self,ajustar=False):
         if self.uid_eq is None:raise ValueError('Escolha primeiro o equipamento.')
@@ -657,6 +854,9 @@ class AssociarEquipamentos(EdicaoModelagem):
         g=linha(p)
         f=g.lineLocatePoint(clique)/g.length() if clique else None
         pos=gm.posicionar(self.assistente.previa,e,p,posicao=f)
+        if self.uid_pipe!=u:
+            self.montante.setCurrentIndex(0)
+            self.jusante.setCurrentIndex(0)
         self.uid_pipe=u
         self.fracao.setValue((pos['fracao']-p['inicio'])/(p['fim']-p['inicio']))
         self._opcoes_orientacao()
@@ -700,8 +900,16 @@ class AssociarEquipamentos(EdicaoModelagem):
 
     def editar_composicao(self):
         if self.hidraulico.currentData()!='BOOSTER':raise ValueError('Selecione Composição de booster como tipo hidráulico.')
+        s=self._sugestoes().get(self.uid_eq,{})
+        pipes='; '.join(f"{gm.nome(self.pipes[c['segmento']])} ({c['distancia_m']:.2f} m, {c['segmento']})"
+                        for c in s.get('candidatos',())[:5])
+        proximos='; '.join(f"{gm.nome(self.equipamentos[e['uid']])} ({e['categoria']}, {e['distancia_m']:.2f} m, {e['uid']})"
+                           for e in s.get('equipamentos_proximos',())[:5])
+        ajuda='Declare os componentes e indique os Pipes de sucção e recalque pelos WNA_UIDs exportáveis.'
+        if pipes:ajuda+='\nPipes próximos para conferência: '+pipes
+        if proximos:ajuda+='\nEquipamentos próximos para conferência: '+proximos
         texto,ok=QInputDialog.getMultiLineText(self,'Composição do booster',
-            'Identifique os componentes pelos WNA_UIDs exportáveis. Deixe os campos incompletos como pendência.',
+            ajuda,
             json.dumps(self.composicao or dict(bombas=[],pipes=[],succao=None,recalque=None,nos=[],dispositivos=[]),
                        ensure_ascii=False,indent=2))
         if ok:
@@ -712,8 +920,14 @@ class AssociarEquipamentos(EdicaoModelagem):
 
     def _posicao(self):
         if self.uid_eq is None or self.uid_pipe is None:raise ValueError('Escolha um equipamento e um Pipe.')
-        return gm.posicionar(self.assistente.previa,self.equipamentos[self.uid_eq],self.pipes[self.uid_pipe],
-                            posicao=self.fracao.value())
+        p=self.pipes[self.uid_pipe]
+        g=linha(p)
+        f=self.fracao.value()
+        # A precisão do controle de edição não deve criar microsegmentos junto ao nó.
+        if g:
+            if f*g.length()<=1e-6:f=0.
+            elif (1-f)*g.length()<=1e-6:f=1.
+        return gm.posicionar(self.assistente.previa,self.equipamentos[self.uid_eq],p,posicao=f)
 
     def destacar(self):
         e=self.equipamentos.get(self.uid_eq)
@@ -725,6 +939,12 @@ class AssociarEquipamentos(EdicaoModelagem):
             pts=[QgsPointXY(*d[k]) for k in ('xy_original','xy_adotada')]
             itens.extend([('tubo',linha(p)),('local',QgsGeometry.fromPointXY(pts[1])),
                           ('vinculo',QgsGeometry.fromPolylineXY(pts))])
+        s=self._sugestoes().get(self.uid_eq,{})
+        if not self.uid_pipe or (s.get('plano') or {}).get('segmento')==self.uid_pipe:
+            ids=s.get('incidentes') or [c['segmento'] for c in s.get('candidatos',())]
+            itens.extend(('tubo',linha(self.pipes[u])) for u in ids if u!=self.uid_pipe)
+            if not self.uid_pipe:
+                itens.extend(('local',QgsGeometry.fromPointXY(QgsPointXY(*c['xy']))) for c in s.get('candidatos',()))
         self.pagina.central.mapa.destacar_investigacao(itens,self.pagina.crs_foto,True)
 
     def prever(self):
@@ -733,8 +953,17 @@ class AssociarEquipamentos(EdicaoModelagem):
         mont,jus=self.montante.currentData(),self.jusante.currentData()
         if t in gm.DIRECIONAIS and mont and jus and mont==jus:
             raise ValueError('Escolha lados de entrada e saída distintos.')
-        self.plano=dict(a,hidraulico=t,montante=mont,jusante=jus,nota=self.nota.text().strip(),composicao=self.composicao)
         p=self.pipes[self.uid_pipe]
+        e=self.equipamentos[self.uid_eq]
+        s=self._sugestoes().get(self.uid_eq,{}).get('plano') or {}
+        mesma_proposta=(s.get('segmento')==a['segmento'] and s.get('hidraulico')==t and
+                        abs(s['fracao']-a['fracao'])*p['comprimento_m']/(p['fim']-p['inicio'])<=1e-6)
+        d=self.itens.get(self.uid_eq,{})
+        estado=('CONFIRMADA' if mesma_proposta and not d else 'ALTERADA_MANUALMENTE')
+        self.plano=dict(a,hidraulico=t,montante=mont,jusante=jus,nota=self.nota.text().strip(),composicao=self.composicao,
+            atividade=self.atividade.currentData(),estado=estado,referencia_fonte=self.chaves_fonte.get(self.uid_eq),
+            assinatura_equipamento=sug.assinatura_geometria(e),assinatura_pipe=sug.assinatura_pipe(p),
+            sugestao_rev=self.revisao_sugestoes.get('rev') if mesma_proposta else None)
         f=self.fracao.value()
         texto=f"EQUIPAMENTO · {ROTULOS_EQUIPAMENTO.get(t,t)} · deslocamento {a['deslocamento_m']:.3f} m · posição adotada no Pipe {a['fracao']:.8g}"
         if t in (*gm.DIRECIONAIS,'HYDRANT','AIR_VALVE') and 0.<f<1.:
@@ -745,6 +974,8 @@ class AssociarEquipamentos(EdicaoModelagem):
             texto+='\nA preparação nativa precisa de um nó topológico na posição. A associação fica pendente.'
         if t in gm.DIRECIONAIS and (not mont or not jus):
             texto+='\nA orientação está pendente. Selecione a entrada e a saída quando forem conhecidas.'
+        elif t=='BOOSTER':
+            texto+='\nO ponto fica no inventário. A composição precisa indicar os equipamentos, a sucção e o recalque.'
         self.destacar()
         self.status.setText(texto)
         self.gravar_b.setEnabled(True)
@@ -760,12 +991,24 @@ class AssociarEquipamentos(EdicaoModelagem):
             self.assistente.tipos[t].setChecked(True)
         self.assistente.validar()
 
+    def sem_associacao(self,estado):
+        if not self.uid_eq:raise ValueError('Selecione um equipamento.')
+        e=self.equipamentos[self.uid_eq]
+        d=dict(equipamento=self.uid_eq,hidraulico=self.hidraulico.currentData(),estado=estado,
+               atividade=self.atividade.currentData(),nota=self.nota.text().strip(),
+               referencia_fonte=self.chaves_fonte.get(self.uid_eq),assinatura_equipamento=sug.assinatura_geometria(e),
+               sugestao_rev=self.revisao_sugestoes.get('rev'))
+        self.salvar_registro(dict(self.itens,**{self.uid_eq:d}))
+        self.editar(self.uid_eq)
+        self.atualizar_tabela()
+        self.assistente.validar()
+
     def remover(self,reverter=False):
         if self.uid_eq not in self.itens:raise ValueError('O equipamento selecionado não tem associação editada.')
         itens=dict(self.itens)
-        ant=self.anterior() if reverter else {}
-        if self.uid_eq in ant:itens[self.uid_eq]=ant[self.uid_eq]
-        else:itens.pop(self.uid_eq)
+        anterior=gm.decisao_anterior(self._historico_decisoes(),self.uid_eq) if reverter else None
+        if anterior is None:itens.pop(self.uid_eq)
+        else:itens[self.uid_eq]=anterior
         self.salvar_registro(itens)
         self.editar(self.uid_eq)
         self.atualizar_tabela()

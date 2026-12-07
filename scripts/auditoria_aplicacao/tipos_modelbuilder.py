@@ -85,7 +85,7 @@ def composicoes_booster(equipamentos,perfil,registros,vinculos):
     por_uid={r['uid']:r['tipo'] for r in registros}
     relacoes={r['uid']:r for r in vinculos if r['tipo']=='PUMP'}
     for e in equipamentos:
-        if e['categoria']!='BOOSTER':continue
+        if e['categoria']!='BOOSTER' or e.get('sem_associacao_modelagem'):continue
         a=e.get('associacao_modelagem') if not e.get('associacao_invalida') else None
         d=(a or {}).get('composicao') or atributos('BOOSTER',e.get('atributos_originais') or {},perfil).get('composicao') or {}
         campos={'bombas':{'PUMP'},'pipes':{'PIPE'},'nos':set(TIPOS_NOS),

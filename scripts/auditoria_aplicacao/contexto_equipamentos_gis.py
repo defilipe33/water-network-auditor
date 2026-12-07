@@ -7,7 +7,7 @@ from .modelo_gis import identificar, descrever
 from .associacoes_gis import vigentes, pendencias, verificar_referencia
 from auditoria_fronteiras.entradas import digest, valor_python
 
-EQUIPAMENTOS = frozenset(('PRV','TCV','FCV','PBV','AIR_VALVE','PUMP','BOOSTER',
+EQUIPAMENTOS = frozenset(('PRV','PSV','TCV','FCV','PBV','AIR_VALVE','PUMP','BOOSTER',
                          'RESERVOIR','TANK','HYDRANT','REGISTRO','DISPOSITIVO','ENTRADA'))
 
 

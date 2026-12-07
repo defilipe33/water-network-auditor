@@ -280,7 +280,7 @@ class ResolverConexoes(QDialog):
             def clique(pt,sair):
                 g,tol=clique_metricas(canvas,pt,self.pagina.crs_foto)
                 candidatos=indice.consultar(g,tol)
-                alvo=escolher(self,candidatos,lambda x:nome(x[2]))
+                alvo=escolher(self,candidatos,lambda x:nome(x[2]),canvas=canvas,crs=self.pagina.crs_foto)
                 if alvo:
                     _,u,_,linha_alvo=alvo
                     f=fracao_clicada(linha_alvo,g,tol*.375)

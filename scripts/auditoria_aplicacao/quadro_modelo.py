@@ -7,7 +7,7 @@ from .modelo_gis_ui import aviso, combo
 
 GRUPOS_QUADRO = {
     'REDES': ('PIPE',),
-    'EQUIPAMENTOS': ('PRV', 'TCV', 'FCV', 'PBV', 'AIR_VALVE', 'HYDRANT', 'REGISTRO',
+    'EQUIPAMENTOS': ('PRV', 'PSV', 'TCV', 'FCV', 'PBV', 'AIR_VALVE', 'HYDRANT', 'REGISTRO',
                      'PUMP', 'BOOSTER', 'RESERVOIR', 'TANK', 'ENTRADA', 'DISPOSITIVO'),
     'ÁREAS': ('SETOR', 'ZONA_VRP', 'ZONA_BOOSTER', 'ZONA'),
     'CONECTIVIDADE': ('JUNCTION',),

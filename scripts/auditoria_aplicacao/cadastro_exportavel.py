@@ -13,6 +13,7 @@ from auditoria_fronteiras.modelos import verificar_cancelamento
 from .dependencias_gis import RedeGIS
 from . import conjuntos_modelagem as conjuntos
 from .exportar_macro_origem import NOS, PIPES, REAIS, _csv, _vetor
+from . import intervencoes_gis as interv
 from .topologia_derivada import preparar as materializar
 from .publicar_pasta_gis import publicar
 from .valores_exportacao_gis import normalizar
@@ -148,6 +149,7 @@ def preparar(foto,inventario,*,modo_atividade='A_DEFINIR',atividades=None,contag
                                    'origem','atributos_originais')} for t in chain(tubos,junctions,equipamentos,areas)]
     manifesto=dict(versao=VERSAO,escopo='CADASTRO_COMPLETO',projeto=foto['projeto_uid'],execucao=foto['uuid'],
                    hipotese=foto.get('hipotese'),crs=foto['crs'],unidades={'comprimento':'m','diametro':'mm'},
+                   data_utc=foto.get('data_utc'),propostas_aplicadas=sorted(propostas),
                    tolerancia_grafo_m=foto.get('parametros',{}).get('tolerancia'),
                    origens=foto['origens_validas'] if origens is None else origens,
                    regra_atividade=modo_atividade,contagens=cobertura,fontes=contagem or {},avisos=avisos,
@@ -199,7 +201,7 @@ def _selecoes_modelbuilder(previa,selecoes,escopo):
 def _normalizar_previa(previa,cancelar):
     pendencias=[]
     dados={}
-    for k in ('cadastro','equipamentos','operacoes','nos','pipes','areas'):
+    for k in ('cadastro','equipamentos','operacoes','nos','pipes','areas','intervencoes'):
         dados[k]=[]
         for i,r in enumerate(previa.get(k,())):
             verificar_cancelamento(cancelar)
@@ -232,6 +234,8 @@ def exportar(previa,pasta,formato,cancelar=None,etapa=lambda *_:None,*,selecoes=
     catalogo=normalizar(catalogo,m['serializacao_pendencias'],'conjuntos')
     pipe_campos={**PIPE_CAMPOS,**conjuntos.CAMPOS}
     no_campos={**NOS,**conjuntos.CAMPOS}
+    pipe_campos.update(interv.CAMPOS)
+    no_campos.update(interv.CAMPOS)
     pontos={'junctions':nos}
     reais=REAIS
     if modelbuilder:
@@ -244,6 +248,7 @@ def exportar(previa,pasta,formato,cancelar=None,etapa=lambda *_:None,*,selecoes=
         pipe_campos.update(mb.CAMPOS_PIPE)
         no_campos.update(mb.CAMPOS_NO)
         no_campos.update(mb.CAMPOS_EQUIPAMENTO)
+        if formato!='ESRI Shapefile':no_campos['WNA_EQUIP_UID']='WNA_EQUIP_UID'
         reais=REAIS | mb.CAMPOS_REAIS
         if formato=='CSV':
             from .investigacao_gis import geometria
@@ -270,15 +275,27 @@ def exportar(previa,pasta,formato,cancelar=None,etapa=lambda *_:None,*,selecoes=
     if modelbuilder:
         m.update(exportacao=modelbuilder['escopo'],elementos_exportados=manifesto_mb['quantidades'],
                  incompleto=manifesto_mb['incompleto'],excluidos=manifesto_mb['excluidos'])
+    hip=(m.get('hipotese') or {}).get('uuid')
+    eq_ids={a['elemento_uid'] for a in associacoes if a['tipo_elemento']=='EQUIPAMENTO'}
+    eq_inventario=[dict(r,wkb=r.get('wkb_original') or r.get('wkb'),categoria=r.get('categoria_gis',r['categoria']))
+                   for r in previa['equipamentos'] if not somente_conjuntos or r['uid'] in eq_ids]
+    rastros=interv.materializacao(previa,pipes,list(chain.from_iterable(pontos.values())),eq_inventario,modelbuilder,
+                                  manifesto_mb if modelbuilder else None,cancelar)
+    if somente_conjuntos:
+        ids=set().union(*(interv.chaves(r) for r in chain(pipes,*pontos.values(),eq_inventario)))
+        refs={r.get('conexao_uid') for r in associacoes if r.get('conexao_uid')}
+        rastros=[r for r in rastros if ids.intersection(r['elementos']) or r['registro'] in refs]
+    pipes=interv.resumir(pipes,rastros,hip)
+    pontos={nome:interv.resumir(rs,rastros,hip) for nome,rs in pontos.items()}
+    eq_inventario=interv.resumir(eq_inventario,rastros,hip)
+    m['intervencoes']=dict(quantidade=len(rastros),tabela='WNA_INTERVENCOES',referencia='WNA_REF',
+                         hip=hip,execucao=m['execucao'])
     etapa(0,'Gravando cadastro, derivados e tabelas de procedência')
     with TemporaryDirectory(prefix='.cadastro_',dir=pasta) as arq:
         saida=Path(arq)/'saida'
         saida.mkdir()
         gpkg=saida/'cadastro_modelagem.gpkg'
         camadas_auxiliares={}
-        eq_ids={a['elemento_uid'] for a in associacoes if a['tipo_elemento']=='EQUIPAMENTO'}
-        eq_inventario=[dict(r,wkb=r.get('wkb_original') or r.get('wkb'),categoria=r.get('categoria_gis',r['categoria']))
-                       for r in previa['equipamentos'] if not somente_conjuntos or r['uid'] in eq_ids]
         if modelbuilder or eq_ids:
             from collections import defaultdict
             grupos=defaultdict(list)
@@ -287,6 +304,7 @@ def exportar(previa,pasta,formato,cancelar=None,etapa=lambda *_:None,*,selecoes=
                 for r in previa['areas']:grupos['referencia_'+r['categoria'].lower()].append(r)
             campos_aux=dict(uid='WNA_UID',feicao='WNA_ORIG',id='WNA_ID_GIS',categoria='CATEGORIA',label='LABEL',
                             camada='FONTE',procedencia='PROCED',atividade='ATIVIDADE')
+            campos_aux.update(interv.CAMPOS)
             camadas_auxiliares={nome:(ogr.wkbMultiPoint if nome.startswith('inventario_') else ogr.wkbMultiPolygon,rs)
                                 for nome,rs in grupos.items() if nome.isascii() and nome.replace('_','').isalnum()}
         ds=None
@@ -298,7 +316,7 @@ def exportar(previa,pasta,formato,cancelar=None,etapa=lambda *_:None,*,selecoes=
             atributos[nome]=preservar
             if formato!='CSV':
                 _vetor(saida,formato,nome,tipo,campos,rs,crs,cancelar,ds,reais=tipos_reais,
-                       inteiros=('WNA_ATV_MB',),atributos=preservar)
+                       inteiros=('WNA_ATV_MB','WNA_MODIF'),atributos=preservar)
         try:
             if formato=='GPKG':ds=ogr.GetDriverByName(formato).CreateDataSource(str(gpkg))
             feicoes('pipes',ogr.wkbLineString,pipe_campos,pipes)
@@ -306,6 +324,10 @@ def exportar(previa,pasta,formato,cancelar=None,etapa=lambda *_:None,*,selecoes=
                 feicoes(nome,ogr.wkbPoint,no_campos,linhas)
             for nome,(tipo,linhas) in camadas_auxiliares.items():
                 feicoes(nome,tipo,campos_aux,linhas)
+            conexoes=_conexoes_exportadas(tabelas_operacoes(previa,associacoes,somente_conjuntos),m)
+            if conexoes:
+                feicoes('conexoes_wna',ogr.wkbPoint,dict(uid='UID',nome='NOME',resultado='RESULTADO',**interv.CAMPOS),
+                        interv.resumir(conexoes,rastros,hip))
         finally:
             if ds is not None:ds.Destroy()
         referencias=[r for a in atributos.values() for r in a.referencias]
@@ -341,14 +363,17 @@ def exportar(previa,pasta,formato,cancelar=None,etapa=lambda *_:None,*,selecoes=
                                     (r.get('uid',r.get('uid_exportado',r.get('uuid'))),
                                      json.dumps(r,ensure_ascii=False,allow_nan=False)))
                 _tabela_associacoes(con,catalogo,associacoes,cancelar)
+                _tabela_intervencoes(con,rastros,cancelar)
         _csv(saida,'pipes',(*pipe_campos,'fontes','componente'),pipes,cancelar)
         for nome,linhas in pontos.items():
             _csv(saida,nome,(*no_campos,'xy','portas','equipamento_uid'),linhas,cancelar)
         _csv(saida,'inventario_cadastral',('uid','feicao','id','label','categoria','fontes','camada','atributos_originais'),
              tabelas['inventario_cadastral'],cancelar)
         _csv(saida,'WNA_REFERENCIAS_ATRIBUTOS',COLUNAS_REFERENCIA,referencias,cancelar)
+        _csv(saida,'WNA_INTERVENCOES',interv.COLUNAS,rastros,cancelar)
         (saida/'WNA_DICIONARIO_ATRIBUTOS.json').write_text(json.dumps(dict(campos=dicionario,
             atividade={'WNA_ATIVO':'Texto legado preservado','WNA_ATV_MB':ATIVIDADE_MODELBLDR},
+            intervencoes=dict(campos=interv.CAMPOS,tabela='WNA_INTERVENCOES',chave='WNA_REF → uid'),
             inventario='inventario_cadastral.csv · valores JSON originais por uid_cadastro',
             limitacoes='O inventário preserva o valor normalizado e o tipo de origem quando o campo usa armazenamento auxiliar.'),
             ensure_ascii=False,indent=2,allow_nan=False),encoding='utf-8')
@@ -377,7 +402,7 @@ def exportar(previa,pasta,formato,cancelar=None,etapa=lambda *_:None,*,selecoes=
                                     referencia_anterior=modelbuilder.get('referencia_anterior'))
             mb.arquivos(saida,esperado,pendencias,manifesto_mb,_csv,cancelar)
             _csv(saida,'WNA_EQUIPAMENTOS_INVENTARIO',('uid','categoria','id','label','wkb','declaracoes',
-                 'associacao_modelagem','associacao_invalida','atributos_originais'),eq_inventario,cancelar)
+                 'estado_associacao','atividade','associacao_modelagem','associacao_invalida','atributos_originais'),eq_inventario,cancelar)
             _csv(saida,'WNA_DECISOES_PIPES',('uid','original','gis_id','funcao','atividade','participacao',
                 'participacao_pretendida','uso_pipe_rev','justificativa_uso','exportacao','decisao_perfil','justificativa_exportacao'),
                 (r for r in pipes if r.get('uso_pipe_rev') or r.get('decisao_perfil')),cancelar)
@@ -390,6 +415,39 @@ def exportar(previa,pasta,formato,cancelar=None,etapa=lambda *_:None,*,selecoes=
         (saida/'validacao.json').write_text(json.dumps(m,ensure_ascii=False,indent=2),encoding='utf-8')
         publicar(saida,destino,cancelar)
     return destino
+
+
+def tabelas_operacoes(previa,associacoes,somente_conjuntos):
+    if not somente_conjuntos:return previa['operacoes']
+    refs={a.get('conexao_uid') for a in associacoes if a.get('conexao_uid')}
+    return [r for r in previa['operacoes'] if r['uuid'] in refs]
+
+
+def _conexoes_exportadas(operacoes,m):
+    from qgis.core import QgsCoordinateReferenceSystem,QgsCoordinateTransformContext
+    from .mapa_topologia_gis import _ponto,geometria_referencia
+    from .procedencia_conexoes import nome_conexao
+    destino=QgsCoordinateReferenceSystem(m['crs'])
+    saida=[]
+    for r in operacoes:
+        if r['tipo']!='CONEXAO':continue
+        g=geometria_referencia(r,destino,QgsCoordinateTransformContext())
+        if g is None and (pontos:=r.get('pontos_rede')) and r.get('crs_rede')==m['crs']:g=_ponto(pontos[0])
+        if g and g.type()==0 and not g.isMultipart():
+            saida.append(dict(uid=r['uuid'],nome=nome_conexao(r),resultado=r.get('resultado'),wkb=bytes(g.asWkb())))
+    return saida
+
+
+def _tabela_intervencoes(con,rastros,cancelar):
+    colunas=interv.COLUNAS
+    con.execute('CREATE TABLE WNA_INTERVENCOES (fid INTEGER PRIMARY KEY, '+','.join(k+' TEXT' for k in colunas)+')')
+    con.execute('CREATE UNIQUE INDEX idx_intervencoes_uid ON WNA_INTERVENCOES (uid)')
+    con.execute("INSERT INTO gpkg_contents (table_name,data_type,identifier) VALUES ('WNA_INTERVENCOES','attributes','WNA_INTERVENCOES')")
+    inserir='INSERT INTO WNA_INTERVENCOES ('+','.join(colunas)+') VALUES ('+','.join('?' for _ in colunas)+')'
+    for r in rastros:
+        verificar_cancelamento(cancelar)
+        con.execute(inserir,tuple(json.dumps(v,ensure_ascii=False) if isinstance(v,(list,dict,tuple,bool)) else v
+                                  for v in (r.get(k) for k in colunas)))
 
 
 def _tabela_associacoes(con,catalogo,associacoes,cancelar):

@@ -126,9 +126,10 @@ def vigentes(caminho, projeto_uid):
 
 
 def salvar_revisao(caminho, projeto_uid, tipo, dados, uid=None, esperada=None, *, referencia=None):
+    from .sugestoes_equipamentos import TIPO as SUGESTOES
     if tipo not in ('ORIGEM','CONEXAO','PIPE','HIPOTESE','DECISAO','DESTINO_ZONA','CORREDOR_NOME','CONJUNTO_WG',
                     'MODELBUILDER_PERFIL','MODELBUILDER_EXPORTACAO','MODELBUILDER_CORRECAO','MODELBUILDER_DESTINO',
-                    'MODELBUILDER_VALIDACAO_CORRECAO','MODELBUILDER_USO_PIPES','MODELBUILDER_ASSOC_EQUIP'):
+                    'MODELBUILDER_VALIDACAO_CORRECAO','MODELBUILDER_USO_PIPES','MODELBUILDER_ASSOC_EQUIP',SUGESTOES):
         raise ValueError('Tipo de revisão inválido.')
     dados={k:v for k,v in dados.items() if k not in ('uuid','rev','tipo','anterior','data_utc')}
     if tipo in ('ORIGEM','CONEXAO','PIPE') and dados.get('situacao') not in SITUACOES:
@@ -155,6 +156,9 @@ def salvar_revisao(caminho, projeto_uid, tipo, dados, uid=None, esperada=None, *
     if tipo in ('MODELBUILDER_USO_PIPES','MODELBUILDER_ASSOC_EQUIP'):
         from .gestao_modelagem import validar
         validar(dados,projeto_uid,tipo)
+    if tipo==SUGESTOES:
+        from .sugestoes_equipamentos import validar_revisao
+        validar_revisao(dados,projeto_uid)
     if tipo=='MODELBUILDER_CORRECAO':
         from .correcao_modelbuilder import validar
         validar(dados,projeto_uid)
@@ -182,6 +186,10 @@ def salvar_revisao(caminho, projeto_uid, tipo, dados, uid=None, esperada=None, *
         r=con.execute('SELECT rev,tipo,dados FROM TG_REVISOES WHERE uuid=? ORDER BY rowid DESC LIMIT 1',(uid,)).fetchone()
         if (r[0] if r else None)!=esperada or r and r[1]!=tipo:
             raise ValueError('Revisão alterada por outra sessão. Reabra antes de salvar.')
+        if tipo in ('CONEXAO','PIPE'):
+            from .procedencia_conexoes import procedencia
+            origem=json.loads(r[2]) if r else dados
+            dados['procedencia_relacao']=procedencia(dict(origem,tipo=tipo))
         if r and tipo=='MODELBUILDER_CORRECAO' and dados.get('estado')=='APLICADA' and json.loads(r[2])['estado']=='APLICADA':
             raise ValueError('A correção já foi aplicada. Confira a validação ou reverta antes de reaplicar.')
         data=_agora()
@@ -218,7 +226,7 @@ def salvar_separacao_modelbuilder(caminho,projeto,hipotese,dados,relacao,uid,esp
         dados=dict(dados,nova_hipotese={'uuid':hip_uid,'rev':hip_rev},relacao_uid=rel_uid)
         validar(dados,projeto)
         con.executemany('INSERT INTO TG_REVISOES VALUES(?,?,?,?,?,?)',[
-            (rel_rev,rel_uid,'CONEXAO',None,data,_json(relacao)),
+            (rel_rev,rel_uid,'CONEXAO',None,data,_json(dict(relacao,procedencia_relacao='DERIVADA'))),
             (hip_rev,hip_uid,'HIPOTESE',None,data,_json(h)),
             (dec_rev,uid,TIPO,esperada,data,_json(dados)),
         ])
@@ -268,6 +276,8 @@ def salvar_resolucao_modelbuilder(caminho,projeto,hipotese,dados,plano,uid,esper
                     raise ValueError('Uma revisão proposta de ligação é inválida.')
                 if rev!=op['antecessora']:
                     raise ValueError('A alteração não se baseia na revisão vigente da ligação.')
+                from .procedencia_conexoes import procedencia
+                nova['procedencia_relacao']=procedencia(dict(nova,tipo='CONEXAO'))
                 rev=uuid4().hex
                 con.execute('INSERT INTO TG_REVISOES VALUES(?,?,?,?,?,?)',
                             (rev,u,'CONEXAO',op['antecessora'],data,_json(nova)))

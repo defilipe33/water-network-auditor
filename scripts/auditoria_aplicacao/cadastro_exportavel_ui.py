@@ -68,6 +68,7 @@ class CadastroExportavelUI:
                           QgsProject.instance().transformContext(),unidades=foto.get('unidades'),
                           exigir_rede=False,inventario_completo=True)
             def conferir(cancelar,etapa):
+                from . import intervencoes_gis as interv, persistencia_grafo_gis as pg
                 detalhes={}
                 inv=ler(prep,cancelar,etapa,cadastro=detalhes)
                 from .executar_grafo_gis import _declaracoes_existentes
@@ -81,6 +82,7 @@ class CadastroExportavelUI:
                         detalhes[u]=dict(nome=f['nome'],situacao='INDISPONIVEL')
                 previa=cadastro.preparar(foto,inv,modo_atividade=regra,atividades=estado.get('atividades'),
                                          contagem=detalhes,origens=origens,cancelar=cancelar)
+                previa['intervencoes']=interv.historico(foto,pg.revisoes(p.get('arquivo_complementos'),p['uuid']),cancelar)
                 previa['manifesto']['modelo_cadastral_rev']=atual.get('uuid')
                 return previa
             def mostrar(previa):

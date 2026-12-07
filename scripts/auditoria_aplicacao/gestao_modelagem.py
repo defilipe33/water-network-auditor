@@ -9,6 +9,7 @@ from qgis.core import QgsGeometry, QgsPointXY
 from auditoria_fronteiras.entradas import digest
 from . import conjuntos_modelagem as conjuntos
 from .investigacao_gis import geometria
+from . import sugestoes_equipamentos as sugestoes
 from .tipos_modelbuilder import CAMADAS, DIRECIONAIS
 from .validacao_modelbuilder_gis import EPS, linha
 
@@ -45,6 +46,14 @@ def validar(d,projeto,tipo):
                 if not r.get('parte') or not 0<=a<b<=1 or r['participacao']!='MANTER':
                     raise ValueError('A exceção por segmento só pode definir função e atividade.')
         else:
+            estado=r.get('estado','ALTERADA_MANUALMENTE')
+            if (estado not in (*sugestoes.ATIVOS,*sugestoes.SEM_ASSOCIACAO)
+                    or r.get('atividade','A_DEFINIR') not in ATIVIDADES):
+                raise ValueError('Confira a situação e atividade pretendida do equipamento.')
+            if estado in sugestoes.SEM_ASSOCIACAO:
+                if r.get('equipamento')!=u or r.get('hidraulico') not in TIPOS_EQ:
+                    raise ValueError('A decisão sem associação precisa identificar o equipamento.')
+                continue
             f=r.get('fracao')
             if (r.get('hidraulico') not in TIPOS_EQ or r.get('equipamento')!=u or not r.get('parte')
                     or not isinstance(f,(int,float)) or not 0<=f<=1 or not r.get('crs')):
@@ -185,6 +194,16 @@ def nome(r):
     return str(r.get('label') or r.get('gis_id') or r.get('id') or r['uid'])
 
 
+def decisao_anterior(revisoes, uid):
+    """Ignora revisões da coleção que só editaram outros equipamentos."""
+    if not revisoes:return None
+    atual=revisoes[-1]['itens'].get(uid)
+    for revisao in reversed(revisoes[:-1]):
+        anterior=revisao['itens'].get(uid)
+        if anterior!=atual:return anterior
+    return None
+
+
 def posicionar(previa,e,p,*,posicao=None):
     g=linha(p)
     original=geometria(e.get('wkb_original') or e.get('wkb'))
@@ -203,7 +222,7 @@ def posicionar(previa,e,p,*,posicao=None):
 
 
 def aplicar_associacoes(previa,revisao):
-    itens=revisao.get('itens',{})
+    itens=sugestoes.decisoes_por_equipamento(previa['equipamentos'],revisao.get('itens',{}))
     por_parte=defaultdict(list)
     for p in previa['pipes']:por_parte[p['parte']].append(p)
     equipamentos=[]
@@ -216,6 +235,18 @@ def aplicar_associacoes(previa,revisao):
         orig=e.get('wkb_original') or e.get('wkb')
         r=dict(e,wkb_original=orig,categoria_gis=e.get('categoria_gis',e['categoria']),
                categoria=a['hidraulico'],associacao_modelagem=a,declaracoes=[])
+        estado=a.get('estado','ALTERADA_MANUALMENTE')
+        r.update(estado_associacao=estado,atividade=a.get('atividade',e.get('atividade','A_DEFINIR')))
+        if (estado==sugestoes.INVALIDADA or (a.get('assinatura_equipamento') and
+                a['assinatura_equipamento']!=sugestoes.assinatura_geometria(e))):
+            r.update(estado_associacao=sugestoes.INVALIDADA,
+                     associacao_invalida='A referência GIS do equipamento mudou. Revise e confirme a posição.')
+            equipamentos.append(r)
+            continue
+        if estado in sugestoes.SEM_ASSOCIACAO:
+            r['sem_associacao_modelagem']=True
+            equipamentos.append(r)
+            continue
         pos=a['fracao']
         x,y=a['xy_adotada']
         ponto=QgsGeometry.fromPointXY(QgsPointXY(x,y))
@@ -225,6 +256,9 @@ def aplicar_associacoes(previa,revisao):
             for p in por_parte[a['parte']]:
                 inicio,fim=p['inicio'],p['fim']
                 if p.get('original')!=a['pipe_original'] or not inicio-1e-12<=pos<=fim+1e-12 or fim<=inicio:
+                    continue
+                if (p['uid']==a.get('segmento') and a.get('assinatura_pipe') and
+                        a['assinatura_pipe']!=sugestoes.assinatura_pipe(p)):
                     continue
                 g=linha(p)
                 if not g:continue
@@ -238,6 +272,7 @@ def aplicar_associacoes(previa,revisao):
                 for fracao,distancia in ((inicio,f*comprimento),(fim,(1-f)*comprimento)):
                     if distancia<=precisao:pontas.add(fracao)
         if not segmentos or len(pontas)>1:
+            r['estado_associacao']=sugestoes.INVALIDADA
             r['associacao_invalida']='A referência da associação mudou. Confira a posição e o Pipe.'
         else:
             r['wkb']=bytes(ponto.asWkb()).hex()

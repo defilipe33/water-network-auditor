@@ -21,7 +21,8 @@ def inserir(previa,pipes,nos,perfil,tolerancia,substituidos,cancelar):
     for e in previa['equipamentos']:
         verificar_cancelamento(cancelar)
         t,u=e['categoria'],e['uid']
-        if t not in perfil['tipos'] or t not in (*DIRECIONAIS,'HYDRANT','AIR_VALVE'):
+        if (e.get('sem_associacao_modelagem') or e.get('associacao_invalida') or
+                t not in perfil['tipos'] or t not in (*DIRECIONAIS,'HYDRANT','AIR_VALVE')):
             continue
         ds=[d for d in e.get('declaracoes',()) if d['posicao']=='INTERMEDIARIA']
         if not ds:continue

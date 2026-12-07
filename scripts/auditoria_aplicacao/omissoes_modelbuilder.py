@@ -48,7 +48,7 @@ def conferir(previa,pipes,associacoes,cancelar):
         verificar_cancelamento(cancelar)
         manual=e.get('associacao_modelagem') or {}
         portas=[p for d in e.get('declaracoes',()) for p in d.get('portas',())]
-        if manual and not e.get('associacao_invalida'):
+        if manual.get('parte') and not e.get('associacao_invalida') and not e.get('sem_associacao_modelagem'):
             portas.append((manual['parte'],manual['fracao']))
         if (any(sem_suporte(u,f) for u,f in portas) or
                 any(manual.get(k) in omitidos for k in ('montante','jusante'))):

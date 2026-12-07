@@ -44,7 +44,11 @@ def _inserir(lista, titulo, uid, marcado=None):
     return item
 
 
-class TopologiaGIS(QScrollArea,HipotesesGIS,MapaGIS,RelacoesGIS):
+from .alcance_origens_ui import AlcanceOrigensUI
+from .intervencoes_gis_ui import IntervencoesGISUI
+
+
+class TopologiaGIS(QScrollArea,HipotesesGIS,MapaGIS,RelacoesGIS,AlcanceOrigensUI,IntervencoesGISUI):
     def __init__(self, central):
         super().__init__(central)
         self.central=central
@@ -175,6 +179,8 @@ class TopologiaGIS(QScrollArea,HipotesesGIS,MapaGIS,RelacoesGIS):
         self.executar_b.setObjectName('Principal')
         self.resumo=aviso()
         v.addWidget(self.resumo)
+        botao(v,'Consultar alcance da origem…',self.consultar_alcance)
+        botao(v,'Destacar intervenções da rede…',lambda:self.abrir_intervencoes())
         self.categoria=QComboBox()
         self.categoria.currentIndexChanged.connect(self.mudar_resultados)
         self.ordem=QComboBox()
@@ -556,6 +562,16 @@ class TopologiaGIS(QScrollArea,HipotesesGIS,MapaGIS,RelacoesGIS):
         try:return fn()
         except (OSError,ValueError,RuntimeError,sqlite3.Error) as e:self.status.setText(str(e))
 
+    def _tarefa_cartografica(self,nome,operacao,pronto):
+        if self.central.ocupado():return None
+        resultados=[]
+        worker=self.app.atividades.executar_thread(nome,self._projeto()['nome'],operacao,resultados.append,self.status.setText)
+        if worker:
+            op=self.app.atividades.atual
+            worker.finished.connect(lambda:self._com_erro(lambda:pronto(resultados[0]))
+                                    if resultados and op.estado=='CONCLUIDO' else None)
+        return worker
+
     def _preparacao(self):
         return preparar(self._revisao_operacional().get('fontes',[]),list(self.central.modelo_gis.camadas()),
                         self.crs.crs().toWkt(),QgsProject.instance().transformContext(),
@@ -606,6 +622,8 @@ class TopologiaGIS(QScrollArea,HipotesesGIS,MapaGIS,RelacoesGIS):
                 if tipo=='ORIGEM' and dados.get('equipamento'):dados['crs']=crs
                 if tipo=='CONEXAO':
                     dados['crs']=crs
+                    dados.setdefault('contexto_veredito',dict(execucao=(self.dados or {}).get('uuid'),
+                                                            hipotese_rev=(self._hip_ativa or {}).get('rev')))
                     if dados.get('candidato') and candidato and candidato.get('wkb'):dados['wkb']=candidato['wkb']
                 dados['pontos_rede']=pontos_portas(dados['portas'],dlg.tubos)
                 dados['crs_rede']=crs
@@ -1306,8 +1324,11 @@ class TopologiaGIS(QScrollArea,HipotesesGIS,MapaGIS,RelacoesGIS):
         if not pasta:return
         from .exportar_grafo_gis import exportar
         d=self.dados
+        auditoria=self._auditoria_exportacao(d)
+        def gerar(parar,etapa):
+            return exportar(d,pasta,formato,parar,etapa,**auditoria(parar,etapa))
         self.app.atividades.executar_thread('Exportar topologia GIS',d['nome'],
-            lambda parar,etapa:exportar(d,pasta,formato,parar,etapa),
+            gerar,
             lambda destino:self.status.setText('Exportação salva em '+str(destino)),self.status.setText)
 
     def exportar_previa(self):
@@ -1318,6 +1339,27 @@ class TopologiaGIS(QScrollArea,HipotesesGIS,MapaGIS,RelacoesGIS):
         if not pasta:return
         from .topologia_derivada import exportar
         foto=self.dados
+        auditoria=self._auditoria_exportacao(foto)
         self.app.atividades.executar_thread('Gerar prévia da topologia',foto['nome'],
-            lambda parar,etapa:exportar(foto,pasta,parar,etapa),
+            lambda parar,etapa:exportar(foto,pasta,parar,etapa,**auditoria(parar,etapa)),
             lambda caminho:self.status.setText('Prévia salva em '+str(caminho)),self.status.setText)
+
+    def _auditoria_exportacao(self,foto):
+        projeto=self._projeto()
+        modelo=next((r for r in revisoes(projeto) if r['uuid']==foto.get('modelo_rev')),None)
+        fontes=[f for f in (modelo or {}).get('fontes',()) if f['categoria'] in ('PIPE','JUNCTION')]
+        prep=self._com_erro(lambda:preparar(fontes,self.central.modelo_gis.camadas(),foto['crs'],
+                            QgsProject.instance().transformContext(),unidades=foto.get('unidades'),
+                            exigir_rede=False,inventario_completo=True)) if fontes else None
+        arq=self._base_complementos()
+        def ler_auditoria(parar,etapa):
+            from .intervencoes_gis import historico
+            contagem={}
+            if prep:
+                tubos,nos,*_=ler(prep,parar,etapa,cadastro=contagem)
+                dados=[{k:t.get(k) for k in ('uid','camada','id','id_gis','fontes','origem','atributos_originais')}
+                       for t in (*tubos,*nos)]
+            else:dados=[]
+            atos=historico(foto,pg.revisoes(arq,projeto['uuid']),parar)
+            return dict(cadastro=dados,fontes=contagem,intervencoes=atos)
+        return ler_auditoria

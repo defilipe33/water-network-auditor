@@ -50,6 +50,7 @@ class MacroOrigemUI:
         self.orientar_integral = QCheckBox('Orientar os blocos pelas áreas GIS')
         opcoes.addWidget(self.orientar_integral)
         self.calcular_integral_b = botao(v, 'Calcular visão integral', self.calcular_macro_integral)
+        botao(v,'Consultar alcance da origem…',self._consultar_alcance_referencia)
         self.resumo_integral = aviso()
         v.addWidget(self.resumo_integral)
         self._resultado_integral, r = expansivel(v, 'Mapa, árvore e exportação')
@@ -425,6 +426,14 @@ class MacroOrigemUI:
         if origem:
             return dict(m, corredores=m['referencias_por_origem'][origem]['corredores'])
         return m
+
+    def _consultar_alcance_referencia(self):
+        if not self.foto:
+            self.status.setText('Selecione uma execução salva de conectividade.')
+        elif self.central.abrir_conectividade(para_estrutura=True):
+            pagina=self.central.conectividade_gis
+            if pagina.dados is not self.foto:pagina.receber(self.foto)
+            pagina.consultar_alcance()
 
     def _tarefa_cartografica(self, nome, operacao, pronto):
         resultados = []

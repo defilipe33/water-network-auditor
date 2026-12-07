@@ -102,8 +102,8 @@ class EditorProposta(QDialog):
         anteriores = list(self.portas)
         def clique(p,sair):
             g,tol = self.pagina._clique_metricas(p,self.crs)
-            escolha = escolher(self.pagina,self.indice.consultar(g,tol),
-                               lambda e:str(e[2].get('id') or e[1]))
+            escolha = escolher(self.pagina,self.indice.consultar(g,tol),lambda e:str(e[2].get('id') or e[1]),
+                               canvas=self.pagina.app.iface.mapCanvas(),crs=self.crs)
             if escolha is None:return
             _,uid,_,linha=escolha
             porta = (uid,fracao_clicada(linha,g,tol))

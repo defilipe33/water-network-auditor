@@ -77,10 +77,21 @@ def preparar(foto,cancelar=None,*,indices=None,tolerar_pontas=False):
     return saida,list(nos.values()),divisoes,problemas
 
 
-def exportar(foto,pasta,cancelar=None,etapa=lambda *_:None):
+def exportar(foto,pasta,cancelar=None,etapa=lambda *_:None,*,cadastro=(),fontes=None,intervencoes=()):
     from osgeo import ogr,osr
+    from contextlib import closing
+    import sqlite3
+    from . import intervencoes_gis as interv
+    from .atributos_camadas_exportadas import CamposExportados
+    from .cadastro_exportavel import _tabela_intervencoes
+    from .exportar_macro_origem import _csv,_vetor,REAIS
+    from .valores_exportacao_gis import normalizar
     etapa(0,'Materializando os segmentos e conferindo suas conexões')
     tubos,nos,divisoes,problemas=preparar(foto,cancelar)
+    candidatos={r['uid']:r for r in cadastro}
+    rastros=[*intervencoes,*interv.divisoes_foto(foto,cancelar)]
+    hip=(foto.get('hipotese') or {}).get('uuid')
+    tubos,nos=interv.resumir(tubos,rastros,hip),interv.resumir(nos,rastros,hip)
     epsg=osr.SpatialReference()
     if epsg.ImportFromWkt(foto['crs'])!=0:
         raise ValueError('CRS de exportação inválido.')
@@ -95,33 +106,31 @@ def exportar(foto,pasta,cancelar=None,etapa=lambda *_:None):
               'comprimento_m','diametro_mm','material','fontes','proposta','natureza'),tubos),
             ('junctions',ogr.wkbPoint,('uid','natureza','portas'),nos),
         )
-        for nome,tipo,colunas,linhas in configs:
-            camada=ds.CreateLayer(nome,epsg,tipo)
-            if camada is None:raise OSError('Não foi possível criar '+nome)
-            for campo in colunas:
-                real=campo in ('inicio','fim','comprimento_m','diametro_mm')
-                if camada.CreateField(ogr.FieldDefn(campo,ogr.OFTReal if real else ogr.OFTString))!=0:
-                    raise OSError('Não foi possível criar o campo '+campo)
-            if camada.StartTransaction()!=0:raise OSError('O GeoPackage não iniciou a transação.')
-            for r in linhas:
-                verificar_cancelamento(cancelar)
-                f=ogr.Feature(camada.GetLayerDefn())
-                for k in colunas:
-                    valor=r.get(k)
-                    if valor is not None:
-                        f.SetField(k,json.dumps(valor,ensure_ascii=False) if isinstance(valor,list) else
-                                     str(valor) if k=='gis_id' else valor)
-                if nome=='pipes':g=ogr.CreateGeometryFromWkb(r['wkb'])
-                else:
-                    g=ogr.Geometry(ogr.wkbPoint)
-                    g.AddPoint_2D(*r['xy'])
-                f.SetGeometry(g)
-                if camada.CreateFeature(f)!=0:raise OSError('Falha ao escrever '+nome)
-            if camada.CommitTransaction()!=0:raise OSError('Falha ao confirmar '+nome)
-        f=camada=ds=None
+        dicionario=[]
+        originais=set()
+        pendencias_atributos=[]
+        def origem(r):
+            ids={r['parte']} if r.get('parte') else {p[1] for p in r.get('portas',()) if p[0]=='J'}
+            originais.update(ids & candidatos.keys())
+            return [normalizar(candidatos[u],pendencias_atributos,u) for u in sorted(ids & candidatos.keys())]
+        try:
+            for nome,tipo,colunas,linhas in configs:
+                campos={k:k for k in (*colunas,*interv.CAMPOS)}
+                atributos=CamposExportados(nome,linhas,origem,campos,'GPKG',fontes or {},cancelar)
+                _vetor(saida,'GPKG',nome,tipo,campos,linhas,epsg,cancelar,ds,reais=REAIS,
+                       inteiros=('WNA_MODIF',),atributos=atributos)
+                dicionario.extend(atributos.dicionario())
+        finally:ds.Destroy()
+        with closing(sqlite3.connect(saida/'topologia.gpkg')) as con, con:
+            _tabela_intervencoes(con,rastros,cancelar)
+        _csv(saida,'WNA_INTERVENCOES',interv.COLUNAS,rastros,cancelar)
+        _csv(saida,'inventario_cadastral',('uid','camada','id','atributos_originais'),
+             (normalizar(candidatos[u],pendencias_atributos,u) for u in sorted(originais)),cancelar)
+        (saida/'WNA_DICIONARIO_ATRIBUTOS.json').write_text(json.dumps(dicionario,ensure_ascii=False),encoding='utf8')
         validar=dict(execucao=foto['uuid'],projeto=foto['projeto_uid'],hipotese=foto.get('hipotese'),
             algoritmo=foto['algoritmo'],crs=foto['crs'],unidades={'comprimento':'m','diametro':'mm'},
             contagens={'pipes':len(tubos),'junctions':len(nos)},divisoes=divisoes,pendencias=problemas,
+            atributos=dict(correspondencias=len(originais),pendencias=pendencias_atributos),
             conexoes=foto.get('resolucoes_conexoes',{}),
             finalidade='Prévia de topologia GIS para conferência. Revisar pendências e campos antes de importar.')
         (saida/'validacao.json').write_text(json.dumps(validar,ensure_ascii=False,indent=2),encoding='utf-8')

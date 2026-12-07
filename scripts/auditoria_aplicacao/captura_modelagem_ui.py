@@ -37,7 +37,7 @@ def capturar(pagina, janela, elementos, crs, receber, *, rotulo, mensagem, muito
                 pontos.clear()
                 alvos=indice.intersectar(zona)
             else:
-                alvo=escolher(pagina,indice.consultar(g,tol),lambda r:rotulo(r[2]))
+                alvo=escolher(pagina,indice.consultar(g,tol),lambda r:rotulo(r[2]),canvas=canvas,crs=crs)
                 alvos=[alvo[2]] if alvo else []
             if not alvos:
                 pagina._mensagem_captura('Nenhuma feição escolhida. Tente outro local ou pressione Esc.')

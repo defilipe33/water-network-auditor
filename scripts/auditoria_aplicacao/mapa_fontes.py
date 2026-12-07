@@ -211,6 +211,8 @@ class MapaFontes(QObject):
                 'uso_DISTRIBUICAO':QColor(0,150,210,230),'uso_ADUCAO':QColor(20,155,90,245),
                 'uso_RECALQUE':QColor(227,112,22,240),'uso_OUTRA':QColor(145,76,205,240),
                 'uso_A_DEFINIR':QColor(105,115,125,245),
+                'alcance_a':QColor('#148fda'),'alcance_b':QColor('#e79025'),
+                'alcance_comum':QColor('#17ae83'),'alcance_sem':QColor('#87909f'),
             }[papel]
             b=QgsRubberBand(self.canvas,g.type());b.setColor(cor);b.setFillColor(QColor(0,0,0,0));b.setWidth(4 if papel=='tubo' else 3)
             if papel in ('vinculo','correcao_segmento'):

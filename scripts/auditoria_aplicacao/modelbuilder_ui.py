@@ -220,7 +220,7 @@ class AssistenteModelBuilder(QDialog):
         navegar_registros(self.tabela_pendencias,self._localizar_pendencia,self._menu_pendencia,pagina.central.mapa.limpar)
         botao(final,'Diâmetros por fonte…',self.diametros)
         botao(final,'Cobertura por categoria…',lambda:self._acao(self.cobertura))
-        botao(final,'Associar equipamento à rede…',lambda:self._acao(self.associar_equipamento))
+        botao(final,'Revisar associações de equipamentos…',lambda:self._acao(self.associar_equipamento))
         self.corrigir_b=botao(final,'Corrigir pendências topológicas…',lambda:self._acao(self.corrigir_pendencias))
         botao(final,'Histórico de correções…',lambda:self._acao(lambda:self.corrigir_pendencias(historico=True)))
         botao(final,'Conferir importações ou reabrir pacotes…',self.abrir_historico)
@@ -240,6 +240,7 @@ class AssistenteModelBuilder(QDialog):
         self.proximo_b=botao(botoes,'Próximo ›',lambda:self._acao(self.proximo))
         self.validar_b=botao(botoes,'Validar',lambda:self._acao(self.validar))
         self.exportar_b=botao(botoes,'Exportar pacote',lambda:self._acao(self.exportar))
+        self.exportar_b.setObjectName('Principal')
         botao(botoes,'Cancelar',self.cancelar)
         self.tabs.currentChanged.connect(self._mostrar_etapa)
         self._mostrar_etapa()
@@ -563,7 +564,8 @@ class AssistenteModelBuilder(QDialog):
         if cfg['escopo']=='ALCANCAVEL':
             dados=dict(dados,manifesto=dict(dados['manifesto'],origens=list(self.origens_escopo)))
         from . import gestao_modelagem as gm
-        decisoes=gm.consultar(dados['manifesto'],pg.revisoes(self.pagina._complementos(),self.projeto['uuid']))
+        historico=pg.revisoes(self.pagina._complementos(),self.projeto['uuid'])
+        decisoes=gm.consultar(dados['manifesto'],historico)
         assinatura=digest([cfg,sorted(escopo or ()),dados['manifesto']['origens'],
                            [(r['uuid'],r['rev']) for r in selecoes],regra,anterior,observado,
                            {k:r.get('rev') for k,r in decisoes.items()}])
@@ -845,10 +847,13 @@ class AssistenteModelBuilder(QDialog):
         base=self.pagina._complementos(True)
         projeto_uid=self.projeto['uuid']
         raiz=Path(self.projeto['manifesto_wna']).parent.resolve() if self.projeto.get('manifesto_wna') else None
+        foto=self.foto
         def executar(parar,etapa):
+            from . import intervencoes_gis as interv
             self._carregar_anterior(cfg,anterior,observado)
             if criar:destino.preparar(pasta,nome_saida,criar=True)
-            dst=cadastro.exportar(dados,pasta,formato,parar,etapa,selecoes=selecoes,modelbuilder=cfg,escopo=escopo,
+            auditado=dict(dados,intervencoes=interv.historico(foto,pg.revisoes(base,projeto_uid),parar))
+            dst=cadastro.exportar(auditado,pasta,formato,parar,etapa,selecoes=selecoes,modelbuilder=cfg,escopo=escopo,
                                  base_labels=base,nome_saida=nome_saida)
             m=json.loads((dst/'MODELBUILDER.json').read_text(encoding='utf-8'))
             relativo=bool(raiz and dst.resolve().is_relative_to(raiz))

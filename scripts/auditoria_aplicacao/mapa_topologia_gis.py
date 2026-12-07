@@ -1,16 +1,20 @@
 """Consulta cartográfica e camadas geridas das hipóteses GIS."""
 
-from qgis.PyQt.QtCore import Qt, QVariant
-from qgis.PyQt.QtWidgets import QInputDialog
+from qgis.PyQt.QtCore import QPoint, Qt, QVariant
+from qgis.PyQt.QtGui import QColor, QCursor
+from qgis.PyQt.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox,
+                               QInputDialog, QLabel, QPushButton, QVBoxLayout)
 from qgis.core import (
     QgsCategorizedSymbolRenderer, QgsCoordinateReferenceSystem, QgsCoordinateTransform,
     QgsFeature, QgsFeatureRequest, QgsField, QgsGeometry, QgsLineSymbol, QgsMarkerSymbol,
     QgsPointXY, QgsProject, QgsRectangle, QgsRendererCategory, QgsVectorLayer,
 )
-from qgis.gui import QgsMapToolEmitPoint
+from qgis.gui import QgsMapToolEmitPoint, QgsRubberBand
 
 from .grafo_gis import _indexar, ROTULOS
 from .investigacao_gis import geometria
+from . import intervencoes_gis as interv
+from .procedencia_conexoes import nome_conexao,procedencia
 from auditoria_fronteiras.modelos import verificar_cancelamento
 
 
@@ -41,22 +45,22 @@ def _ponto(xy):
     return QgsGeometry.fromPointXY(QgsPointXY(*xy))
 
 
-def _transformar(g, origem, destino):
+def _transformar(g, origem, destino, contexto=None):
     if not origem.isValid() or not destino.isValid():
         raise ValueError('Confira o CRS da geometria e do mapa.')
     if origem!=destino:
-        trans=QgsCoordinateTransform(origem,destino,QgsProject.instance())
+        trans=QgsCoordinateTransform(origem,destino,contexto if contexto is not None else QgsProject.instance())
         if g.transform(trans)!=0:
             raise ValueError('Não foi possível transformar a posição selecionada.')
     return g
 
 
-def geometria_referencia(r, destino):
+def geometria_referencia(r, destino, contexto=None):
     g=geometria(r.get('wkb'))
     if g is None and r.get('xy'):
         g=_ponto(r['xy'])
     if g is None or not r.get('crs'):return None
-    return _transformar(g,QgsCoordinateReferenceSystem(r['crs']),destino)
+    return _transformar(g,QgsCoordinateReferenceSystem(r['crs']),destino,contexto)
 
 
 def pontos_portas(portas,tubos):
@@ -117,12 +121,88 @@ def clique_metricas(canvas,ponto,crs,pixels=8):
     limites=(_transformar(_ponto(xy),origem,crs) for xy in ((x+raio,y),(x,y+raio)))
     return g,max(g.distance(limite) for limite in limites)
 
-def escolher(parent, itens, rotulo):
+def escolher(parent, itens, rotulo, *, canvas=None, crs=None):
     if not itens:return None
     if len(itens)==1:return itens[0]
     nomes=[f'{rotulo(r)} · opção {i+1}' for i,r in enumerate(itens)]
+    if canvas is not None and crs is not None:
+        return EscolhaCartografica(parent,canvas,crs,itens,nomes).escolher()
     nome,ok=QInputDialog.getItem(parent,'Escolher feição no mapa','Foram encontradas várias feições',nomes,editable=False)
     return itens[nomes.index(nome)] if ok else None
+
+
+class EscolhaCartografica(QDialog):
+    def __init__(self,parent,canvas,crs,itens,nomes):
+        super().__init__(parent,Qt.Tool)
+        self.setWindowTitle('Escolher feição no mapa')
+        self.canvas,self.crs,self.itens=canvas,crs,itens
+        self.faixa=QgsRubberBand(canvas,itens[0][3].type())
+        self.faixa.setColor(QColor('#fef153'))
+        self.faixa.setSecondaryStrokeColor(QColor('#172234'))
+        self.faixa.setWidth(5)
+        self.faixa.setZValue(10000)
+        layout=QVBoxLayout(self)
+        self.combo=QComboBox()
+        self.combo.addItems(nomes)
+        self.combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.combo.setMinimumContentsLength(32)
+        for i,nome in enumerate(nomes):self.combo.setItemData(i,nome,Qt.ToolTipRole)
+        layout.addWidget(self.combo)
+        self.detalhe=QLabel()
+        self.detalhe.setWordWrap(True)
+        layout.addWidget(self.detalhe)
+        botoes=QDialogButtonBox()
+        localizar=QPushButton('Localizar no mapa')
+        localizar.clicked.connect(self.localizar)
+        botoes.addButton(localizar,QDialogButtonBox.ActionRole)
+        botoes.addButton('Escolher',QDialogButtonBox.AcceptRole)
+        botoes.addButton(QDialogButtonBox.Cancel)
+        botoes.accepted.connect(self.accept)
+        botoes.rejected.connect(self.reject)
+        layout.addWidget(botoes)
+        self.combo.currentIndexChanged.connect(self.mostrar)
+        self.combo.highlighted.connect(self.mostrar)
+        self.vista=self.combo.view()
+        self.vista.installEventFilter(self)
+        self.mostrar(0)
+
+    def eventFilter(self,obj,event):
+        from qgis.PyQt.QtCore import QEvent
+        if obj is self.vista and event.type()==QEvent.Hide:
+            self.mostrar(self.combo.currentIndex())
+        return super().eventFilter(obj,event)
+
+    def mostrar(self,i):
+        d,_,r,g=self.itens[i]
+        self.faixa.reset(g.type())
+        geom=_transformar(QgsGeometry(g),self.crs,self.canvas.mapSettings().destinationCrs())
+        self.faixa.setToGeometry(geom,None)
+        detalhes=[f'{d:.3f} m do clique']
+        for k,nome in (('camada','Camada'),('gis_id','ID GIS'),('label','Label'),('diametro_mm','Diâmetro (mm)'),
+                       ('material','Material'),('classificacao','Classificação'),('atividade','Atividade')):
+            valor=r.get(k,r.get('id') if k=='gis_id' else r.get('funcao') if k=='classificacao' else None)
+            if valor is not None and valor!='':detalhes.append(f'{nome}: {valor}')
+        self.detalhe.setText(' · '.join(map(str,detalhes)))
+
+    def localizar(self):
+        g=_transformar(QgsGeometry(self.itens[self.combo.currentIndex()][3]),self.crs,
+                      self.canvas.mapSettings().destinationCrs())
+        self.canvas.setCenter(g.boundingBox().center())
+        self.canvas.refresh()
+
+    def escolher(self):
+        self.adjustSize()
+        p=QCursor.pos()
+        tela=QApplication.screenAt(p) or self.canvas.screen()
+        a=tela.availableGeometry()
+        x=p.x()+60 if p.x()<a.center().x() else p.x()-self.width()-60
+        self.move(QPoint(max(a.left(),min(x,a.right()-self.width())),
+                         max(a.top(),min(p.y()+32,a.bottom()-self.height()))))
+        try:return self.itens[self.combo.currentIndex()] if self.exec_()==QDialog.Accepted else None
+        finally:
+            self.faixa.hide()
+            self.canvas.scene().removeItem(self.faixa)
+            self.deleteLater()
 
 
 def fracao_clicada(linha,ponto,tolerancia):
@@ -233,16 +313,18 @@ class MapaTopologiaGIS:
         candidatas={x['uid']:x for x in (resultado or {}).get('diagnosticos',[])
                     if x['tipo'] in ('CONEXAO_T','EXTREMIDADES_PROXIMAS','CRUZAMENTO')}
         representadas=set()
+        foto=resultado or {}
+        aplicados={r['uuid']:r.get('rev') for r in foto.get('participantes',())}
 
         def adicionar(papel,uid,nome,estado,g,registro):
             if g is None or g.isEmpty():return
-            campos[papel].append((uid,nome,estado,g))
+            campos[papel].append((uid,nome,estado,g,registro))
             self.registros[(papel,uid)]=registro
 
         for r in registros:
             u=r['uuid']
             ativo=u in ativos
-            nome=r.get('nome') or r.get('categoria') or u[:8]
+            nome=nome_conexao(r,r.get('categoria') or u[:8])
             try:
                 g=geometria_referencia(r,crs)
                 crs_r=QgsCoordinateReferenceSystem(r.get('crs_rede') or r.get('crs') or '')
@@ -288,12 +370,27 @@ class MapaTopologiaGIS:
             c,nova=self._camada(papel,crs)
             if nova:self._estilo(c,papel)
             provedor=c.dataProvider()
+            novas=[QgsField(k,QVariant.Int if k=='WNA_MODIF' else QVariant.String) for k in interv.CAMPOS
+                   if c.fields().indexOf(k)<0]
+            if novas:
+                provedor.addAttributes(novas)
+                c.updateFields()
             provedor.truncate()
             fs=[]
-            for u,nome,estado,g in feicoes:
+            for u,nome,estado,g,r in feicoes:
                 f=QgsFeature(c.fields())
                 f.setGeometry(g)
-                f.setAttributes([u,nome,estado,contexto])
+                trace=None
+                if r.get('tipo')=='CONEXAO':
+                    aplicado=r.get('rev') and aplicados.get(u)==r['rev']
+                    res=foto.get('resolucoes_conexoes',{}).get(u) if aplicado else None
+                    trace=next(interv._relacao(foto,r,None,res))
+                elif r.get('tipo')=='PIPE':
+                    aplicado=u in foto.get('propostas_aplicadas',()) and aplicados.get(u)==r.get('rev')
+                    trace=interv.registro(foto,r,'PIPE_COMPLEMENTAR',[u],procedencia(r),'APLICADA' if aplicado else 'PENDENTE',chave=u)
+                elif u in candidatas:
+                    trace=interv.registro(foto,r,'CANDIDATA',[u,*r.get('tubos',())],'INFERENCIA','SUGERIDA')
+                f.setAttributes([u,nome,estado,contexto,*interv.campos(trace).values()])
                 fs.append(f)
             provedor.addFeatures(fs)
             c.updateExtents()
