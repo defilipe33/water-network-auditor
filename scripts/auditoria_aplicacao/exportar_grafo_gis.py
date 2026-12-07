@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from auditoria_fronteiras.modelos import verificar_cancelamento
 
-from .analise_modelo_gis import publicar
+from .publicar_pasta_gis import publicar
 from .persistencia_grafo_gis import _verificar
 
 
@@ -119,5 +119,5 @@ def exportar(d, pasta, formato, cancelar=None, etapa=lambda *_:None,*,cadastro=(
             escritor.writerow([r['uid'],r['tipo'],r['situacao'],r.get('componente'),' '.join(r['tubos']),
                                r.get('distancia_m'),r.get('motivo','')])
     verificar_cancelamento(cancelar)
-    temp.rename(destino)
+    publicar(temp,destino,cancelar)
     return destino

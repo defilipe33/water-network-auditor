@@ -12,6 +12,7 @@ from qgis.core import QgsCoordinateReferenceSystem, QgsPointXY, QgsWkbTypes
 from auditoria_fronteiras.entradas import digest
 from auditoria_fronteiras.modelos import verificar_cancelamento
 from .investigacao_gis import geometria
+from .publicar_pasta_gis import publicar
 
 
 def preparar(foto,cancelar=None,*,indices=None,tolerar_pontas=False):
@@ -135,5 +136,5 @@ def exportar(foto,pasta,cancelar=None,etapa=lambda *_:None,*,cadastro=(),fontes=
             finalidade='Prévia de topologia GIS para conferência. Revisar pendências e campos antes de importar.')
         (saida/'validacao.json').write_text(json.dumps(validar,ensure_ascii=False,indent=2),encoding='utf-8')
         verificar_cancelamento(cancelar)
-        saida.rename(destino)
+        publicar(saida,destino,cancelar)
     return destino
