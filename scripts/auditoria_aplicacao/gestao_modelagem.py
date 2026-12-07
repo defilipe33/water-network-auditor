@@ -18,6 +18,7 @@ EQUIPAMENTOS='MODELBUILDER_ASSOC_EQUIP'
 FUNCOES=('A_DEFINIR','DISTRIBUICAO','ADUCAO','RECALQUE','OUTRA')
 ATIVIDADES=('A_DEFINIR','ATIVO','INATIVO')
 PARTICIPACAO=('MANTER','INCLUIR','EXCLUIR')
+EXPORTACAO=('INCLUIR','EXCLUIR')
 TIPOS_EQ=(*[k for k in CAMADAS if k!='JUNCTION'],'BOOSTER','INVENTARIO')
 
 
@@ -77,7 +78,8 @@ def classificar(previa,revisao):
                     v['intervalo'][0]<=p['inicio'] and p['fim']<=v['intervalo'][1]]
         if candidatas:
             r=min(candidatas,key=lambda v:(v['intervalo'][1]-v['intervalo'][0],v['intervalo']))
-        saida.append(dict(p,funcao=r['funcao'],atividade=r['atividade'],uso_pipe_rev=revisao['rev'],
+        saida.append(dict(p,funcao=r['funcao'],atividade=p['atividade'] if r.get('atividade_por_perfil') else r['atividade'],
+                          uso_pipe_rev=revisao['rev'],
                           participacao_pretendida=r['participacao'],justificativa_uso=r.get('nota','')) if r else dict(p))
     return dict(previa,pipes=saida)
 
@@ -106,18 +108,77 @@ def hipoteses_de_uso(h,previa,itens):
                 hipotese_origem={k:h[k] for k in ('uuid','rev')})
 
 
-def selecoes_de_uso(previa):
+def selecoes_de_uso(previa,escopo=None):
     grupos=defaultdict(set)
     for p in previa['pipes']:
-        if not p.get('uso_pipe_rev'):continue
+        if not (p.get('uso_pipe_rev') or p.get('decisao_perfil')):continue
+        if escopo is not None and ('PIPE',p['uid']) not in escopo:continue
         for k in ('atividade','funcao'):
-            grupos[k,p[k]].add(('PIPE',p['uid']))
+            grupos[k,p.get(k) or 'A_DEFINIR'].add(('PIPE',p['uid']))
     m=previa['manifesto']
     for (criterio,valor),chaves in sorted(grupos.items()):
         uid=digest(['classificacao-pipes',m['projeto'],m['execucao'],criterio,valor])
         d=conjuntos.compor(previa,chaves,nome=f'{criterio.capitalize()} · {valor.replace("_"," ")}',categoria='ATIVIDADE',
             subpasta='Classificação dos Pipes',criterio={'campo':criterio,'valor':valor},origem='AUTOMATICA')
         yield dict(d,uuid=uid,rev=digest([uid,sorted(chaves)]))
+
+
+def validar_decisoes_pacote(itens):
+    if not isinstance(itens,dict):raise ValueError('As decisões de Pipes do perfil precisam ser identificadas.')
+    for u,r in itens.items():
+        if not isinstance(u,str) or not u or not isinstance(r,dict) or not r.get('original'):
+            raise ValueError('Uma decisão do perfil está sem identidade WNA.')
+        if r.get('exportacao') not in (None,*EXPORTACAO) or r.get('atividade') not in (None,*ATIVIDADES):
+            raise ValueError('Informe valores independentes de exportação e atividade.')
+        if 'intervalo' in r:
+            i=r['intervalo']
+            if (not r.get('parte') or not isinstance(i,(list,tuple)) or len(i)!=2 or
+                    not all(isinstance(f,(int,float)) for f in i) or not 0<=i[0]<i[1]<=1):
+                raise ValueError('Confira a parte original e o intervalo da decisão por segmento.')
+
+
+def aplicar_perfil(previa,decisoes,cancelar=None):
+    from auditoria_fronteiras.modelos import verificar_cancelamento
+    validar_decisoes_pacote(decisoes)
+    if not decisoes:return previa
+    segmentos=defaultdict(list)
+    for u,r in decisoes.items():
+        if r.get('intervalo'):segmentos[r['parte']].append((u,r))
+    correspondencias=set()
+    dados=[]
+    for p in previa['pipes']:
+        verificar_cancelamento(cancelar)
+        o=p['original']
+        # A exceção mais estreita determina somente os campos preenchidos nela.
+        regras=[(u,r) for u,r in segmentos.get(p['parte'],()) if r['original']==o and
+                r['intervalo'][0]<=p['inicio'] and p['fim']<=r['intervalo'][1]]
+        regras.sort(key=lambda x:(x[1]['intervalo'][1]-x[1]['intervalo'][0],x[0]))
+        if o in decisoes and not decisoes[o].get('intervalo'):regras.append((o,decisoes[o]))
+        if not regras:
+            dados.append(p)
+            continue
+        correspondencias.update(u for u,_ in regras)
+        atividade=next((r['atividade'] for _,r in regras if r.get('atividade')),p['atividade'])
+        omissao=next((r for _,r in regras if r.get('exportacao')),regras[0][1])
+        dados.append(dict(p,atividade=atividade,exportacao=omissao.get('exportacao','INCLUIR'),
+                          justificativa_exportacao=omissao.get('nota',''),decisao_perfil=regras[0][0]))
+    m=dict(previa['manifesto'],decisoes_exportacao_sem_correspondencia=sorted(decisoes.keys()-correspondencias))
+    return dict(previa,pipes=dados,manifesto=m)
+
+
+def impacto_participacao(foto,previa,antes,depois):
+    ids=set(antes)^set(depois)
+    partes={p['parte'] for p in previa['pipes'] if p['original'] in ids}
+    grupos=[c for c in foto['componentes'] if partes.intersection(c['tubos'])]
+    origens={u for c in grupos for u in c.get('origens',())}
+    relacoes=[r for r in foto.get('participantes',()) if any(u in partes for u,_ in r.get('portas',()))]
+    equipamentos=[e for e in previa['equipamentos'] if
+                   (e.get('associacao_modelagem') or {}).get('parte') in partes or
+                   any(u in partes for d in e.get('declaracoes',()) for u,_ in d.get('portas',()))]
+    return (f'{len(ids)} Pipes com participação alterada. Na execução aberta, as partes selecionadas tocam '
+            f'{len(grupos)} componentes e {len(origens)} origens alcançáveis. '
+            f'{len(relacoes)} relações e {len(equipamentos)} equipamentos referenciam essas partes. '
+            'Recalcule a conectividade e os corredores estruturantes para conferir o impacto.')
 
 
 def nome(r):

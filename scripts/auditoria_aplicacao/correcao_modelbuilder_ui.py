@@ -70,6 +70,7 @@ class CorrecaoTopologica(QDialog):
         self.consultar_b=botao(faixa,'Consultar conectividade',self._consultar)
         self.conflitos_b=botao(faixa,'Resolver conexões conflitantes…',lambda:self._acao(self.resolver_conflitos))
         self.prever=botao(faixa,'Pré-visualizar correção',lambda:self._acao(self.preview))
+        botao(v,'Selecionar tubulação no mapa para localizar pendência…',lambda:self._acao(self.localizar_pelo_mapa))
         form=formulario(v)
         self.nota=QLineEdit()
         form.addRow('Observação opcional',self.nota)
@@ -85,6 +86,18 @@ class CorrecaoTopologica(QDialog):
         botao(v,'Revalidar cadastro completo',lambda:self._acao(self._revalidar_completo))
         botao(v,'Encerrar',self.close)
         self.atualizar(pendencias,registros,selecionada=selecionada)
+
+    def localizar_pelo_mapa(self):
+        from .captura_modelagem_ui import capturar
+        elementos=[dict(self.pipes[r['uid']],uid=u,motivo=r['motivo']) for u in self.chaves
+                   if (r:=self.registros_diagnostico[u])['uid'] in self.pipes]
+        if not elementos:raise ValueError('Nenhuma pendência nesta vista possui Pipe localizável.')
+        def mostrar(rs,_):
+            self._mostrar(self.chaves.index(rs[0]['uid']))
+            self._destacar()
+        capturar(self.pagina,self,elementos,self.pagina.crs_foto,mostrar,
+                 rotulo=lambda p:f"{p.get('gis_id') or p['uid'][:8]} · {p.get('camada')} · {p['motivo']}",
+                 mensagem='Clique em uma tubulação com pendência nesta vista. Esc cancela.')
 
     def _alternar(self):
         self.historico=not self.historico

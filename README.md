@@ -1,5 +1,7 @@
 # Water Network Auditor — GIS & WaterGEMS
 
+A **1.19.7** traz seleção cartográfica de Pipes, marcação em lote de conexões e uma ficha que distingue a revisão salva do resultado da execução. O perfil ModelBuilder pode omitir Pipes independentemente da conectividade GIS e da atividade pretendida. [Guia da versão 1.19.7](documentacao/publica/CONECTIVIDADE_E_MODELO_1_19_7.md).
+
 A **1.19.6** registra função, atividade e participação dos Pipes, associa equipamentos à rede pelo mapa e acrescenta uma prévia de materialização para microsegmentos virtuais. [Guia de preparação para o ModelBuilder](documentacao/publica/MODELBUILDER_1_19_6.md).
 
 A **1.19.5** explica buscas sem solução, permite investigar relações protegidas e testa correções localizadas antes de alterar a hipótese. [Guia de investigação e correção local](documentacao/publica/MODELBUILDER_1_19_5.md).

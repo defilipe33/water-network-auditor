@@ -29,7 +29,8 @@ def _csv(saida, nome, colunas, linhas, cancelar):
                         for k, v in r.items() if k in colunas})
 
 
-def _vetor(saida, formato, nome, tipo, campos, linhas, crs, cancelar, ds=None, *, reais=REAIS):
+def _vetor(saida, formato, nome, tipo, campos, linhas, crs, cancelar, ds=None, *, reais=REAIS,
+           inteiros=(), atributos=None):
     from osgeo import ogr
 
     shp = formato == 'ESRI Shapefile'
@@ -45,17 +46,20 @@ def _vetor(saida, formato, nome, tipo, campos, linhas, crs, cancelar, ds=None, *
             raise OSError('Falha ao criar a camada ' + nome)
         nomes = campos if shp else {k: k for k in campos}
         for k, campo in nomes.items():
-            if camada.CreateField(ogr.FieldDefn(campo, ogr.OFTReal if k in reais else ogr.OFTString)) != 0:
+            tipo_campo=ogr.OFTInteger if k in inteiros else ogr.OFTReal if k in reais else ogr.OFTString
+            if camada.CreateField(ogr.FieldDefn(campo,tipo_campo)) != 0:
                 raise OSError('Falha ao criar o campo ' + campo)
+        if atributos is not None:atributos.criar_campos(camada)
         if not shp and camada.StartTransaction() != 0:
             raise OSError('Falha ao iniciar a transação de exportação.')
-        for r in linhas:
+        for i,r in enumerate(linhas):
             verificar_cancelamento(cancelar)
             f = ogr.Feature(camada.GetLayerDefn())
             for k, campo in nomes.items():
                 v = r.get(k)
                 if v is not None:
-                    f.SetField(campo, v if k in reais else str(v))
+                    f.SetField(campo, v if k in reais or k in inteiros else str(v))
+            if atributos is not None:atributos.preencher(f,i)
             if nome=='pipes' or 'xy' not in r:
                 dado=r['wkb']
                 g=ogr.CreateGeometryFromWkb(bytes.fromhex(dado) if isinstance(dado,str) else dado)

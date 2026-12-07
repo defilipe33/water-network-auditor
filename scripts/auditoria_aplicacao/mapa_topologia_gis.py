@@ -85,7 +85,8 @@ class IndiceSelecao:
         self.geometrias=[]
         for e in elementos:
             verificar_cancelamento(cancelar)
-            g=e.get('geom') or geometria(e.get('wkb'))
+            wkb=e.get('wkb')
+            g=e.get('geom') or geometria(wkb.hex() if isinstance(wkb,bytes) else wkb)
             if g is not None and not g.isEmpty():
                 self.elementos.append(e)
                 self.geometrias.append(g)
@@ -103,6 +104,18 @@ class IndiceSelecao:
                 encontrados.append((d,self.elementos[i]['uid'],self.elementos[i],outra))
         return sorted(encontrados,key=lambda r:r[:2])
 
+    def intersectar(self,g):
+        return [self.elementos[i] for i in self.indice.intersects(g.boundingBox())
+                if self.geometrias[i].intersects(g)]
+
+
+def clique_metricas(canvas,ponto,crs,pixels=8):
+    origem=canvas.mapSettings().destinationCrs()
+    g=_transformar(QgsGeometry.fromPointXY(ponto),origem,crs)
+    raio=pixels*canvas.mapUnitsPerPixel()
+    x,y=ponto.x(),ponto.y()
+    limites=(_transformar(_ponto(xy),origem,crs) for xy in ((x+raio,y),(x,y+raio)))
+    return g,max(g.distance(limite) for limite in limites)
 
 def escolher(parent, itens, rotulo):
     if not itens:return None

@@ -221,6 +221,7 @@ class TopologiaGIS(QScrollArea,HipotesesGIS,MapaGIS,RelacoesGIS):
         self.proxima_pagina_b=botao(nav,'Próxima ›',lambda:self.paginar(1))
         self.detalhes=aviso()
         v.addWidget(self.detalhes)
+        self.conexoes_resultado_b=botao(v,'Abrir conexões do resultado…',self.abrir_conexoes_resultado)
         _, mapa=expansivel(v,'Mapa e legenda')
         mapa.addWidget(aviso('Use a árvore de camadas para ajustar a visibilidade. Fontes são triângulos, pentágonos ou losangos. Círculo verde indica conexão confirmada. Contornos tracejados representam hipóteses ou propostas. As linhas auxiliares representam vínculos topológicos.'))
         self.consultar_mapa_b=botao(mapa,'Consultar elemento no mapa',lambda:self.consultar_mapa())
@@ -284,6 +285,7 @@ class TopologiaGIS(QScrollArea,HipotesesGIS,MapaGIS,RelacoesGIS):
             (self.consultar_mapa_b,mapa,'Identifica o registro representado pelo elemento clicado.'),
             (self.revisar_mapa_b,mapa or ('' if tem_conexao else 'Nenhuma conexão representada no mapa.'),'Abre a revisão da conexão selecionada.'),
             (self.destacar_b,falta_resultado,'Realça as geometrias relacionadas.'),
+            (self.conexoes_resultado_b,falta_resultado,'Consulta as relações e candidatas das tubulações do resultado.'),
             (self.aproximar_b,falta_resultado,'Enquadra o resultado selecionado.'),
             (self.anotar_b,falta_resultado,'Salva situação e observação opcional.'),
             (self.revisar_b,falta_resultado or ('' if resultado and resultado.get('tipo') in CANDIDATAS else
@@ -379,6 +381,8 @@ class TopologiaGIS(QScrollArea,HipotesesGIS,MapaGIS,RelacoesGIS):
             self.participantes.clear()
             self.conexoes_lista.clear()
             self._candidatas_tabela={}
+            self._foco_conexao=None
+            self.limpar_desfazer_marcacao()
             self.hipoteses.clear()
             self.crs.setCrs(QgsProject.instance().crs())
             self.resumo.clear()
@@ -490,12 +494,19 @@ class TopologiaGIS(QScrollArea,HipotesesGIS,MapaGIS,RelacoesGIS):
     def alterou_participacao(self,item):
         if item.column()!=0:return
         uid=item.data(Qt.UserRole)
-        if item.checkState()==Qt.Checked and self.registros.get(uid,{}).get('excluido'):
+        r=self._relacao_por_id(uid)
+        if item.checkState()==Qt.Checked and r and self._motivo_participacao(r):
             tabela=item.tableWidget()
             estado=tabela.blockSignals(True)
             item.setCheckState(Qt.Unchecked)
             tabela.blockSignals(estado)
-            self.status.setText('Recupere o complemento antes de incluí-lo em outra hipótese.')
+            self.status.setText(self._motivo_participacao(r))
+        self._participacao_alterada()
+        if r and r['tipo'] in ('CONEXAO','PIPE'):
+            self._focar_conexao(item.row())
+            self.status.setText(self._resumo_decisao(r))
+
+    def _participacao_alterada(self):
         self._resultado_historico=False
         if self.categoria.currentData()=='CRUZAMENTO':self.mudar_resultados(preservar=True)
         self.detalhar_relacao()
@@ -560,9 +571,9 @@ class TopologiaGIS(QScrollArea,HipotesesGIS,MapaGIS,RelacoesGIS):
             etapa(0,'Indexando elementos disponíveis no mapa')
             return tubos,origens,prep[1].toWkt(),(IndiceSelecao(tubos,parar),IndiceSelecao(origens,parar))
         # A seleção/cartografia permanece no thread principal.
-        self.app.atividades.executar_thread('Carregar elementos GIS',self._projeto()['nome'],trabalho,pronto,self.status.setText)
+        return self.app.atividades.executar_thread('Carregar elementos GIS',self._projeto()['nome'],trabalho,pronto,self.status.setText)
 
-    def editar(self,tipo,anterior=None,ponto=None,candidato=None):
+    def editar(self,tipo,anterior=None,ponto=None,candidato=None,*,iniciar_mapa=False):
         if self.central.ocupado():return
         if self._editor is not None:
             self._editor.show()
@@ -573,7 +584,8 @@ class TopologiaGIS(QScrollArea,HipotesesGIS,MapaGIS,RelacoesGIS):
             local=ponto
             if local is None and anterior and anterior.get('xy'):
                 local={k:anterior[k] for k in ('xy','crs')}
-            dlg=EditarComplemento(self,tipo,tubos,eq,local,anterior,candidato)
+            dlg=EditarComplemento(self,tipo,tubos,eq,local,anterior,candidato,
+                                  incluir=bool(anterior and anterior['uuid'] in self._selecionados()))
             if indices is not None:
                 dlg._indice_tubos,dlg._indice_equipamentos=indices
             self._editor=dlg
@@ -582,13 +594,19 @@ class TopologiaGIS(QScrollArea,HipotesesGIS,MapaGIS,RelacoesGIS):
             dlg.escolher_origem.connect(lambda:self.selecionar_no_editor(dlg,crs,origem=True))
             dlg.portas_alteradas.connect(lambda:self._destacar_tubos_editor(dlg,crs_editor))
             dlg.navegar_tubo.connect(lambda uid,aproximar:self._destacar_tubo_editor(dlg,uid,crs_editor,aproximar))
+            dlg.mover_ponto_mapa.connect(lambda i:self.selecionar_no_editor(dlg,crs,mover=i) if i>=0 else None)
+            def preparar_interligacao():
+                portas=list(dlg.portas)
+                dlg.reject()
+                QTimer.singleShot(0,lambda:self.abrir_editor_proposta(portas=portas))
+            dlg.preparar_interligacao.connect(preparar_interligacao)
             if anterior and pg.complemento_editavel(anterior):
                 dlg.configurar_exclusao(lambda:self.excluir_relacao(anterior))
             def salvar(dados):
                 if tipo=='ORIGEM' and dados.get('equipamento'):dados['crs']=crs
                 if tipo=='CONEXAO':
                     dados['crs']=crs
-                    if candidato and candidato.get('wkb'):dados['wkb']=candidato['wkb']
+                    if dados.get('candidato') and candidato and candidato.get('wkb'):dados['wkb']=candidato['wkb']
                 dados['pontos_rede']=pontos_portas(dados['portas'],dlg.tubos)
                 dados['crs_rede']=crs
                 dados['geometrias_rede']={}
@@ -597,11 +615,17 @@ class TopologiaGIS(QScrollArea,HipotesesGIS,MapaGIS,RelacoesGIS):
                     g=t.get('geom')
                     wkb=bytes(g.asWkb()).hex() if g else t.get('wkb')
                     if wkb:dados['geometrias_rede'][uid]=wkb
-                if tipo=='CONEXAO' and not atual and not candidato:
-                    if not self.confirmar_distincao_manual(dlg,dados):return False
+                if tipo=='CONEXAO':
+                    mesmas_portas=atual and sorted(map(tuple,atual['portas']))==dados['portas']
+                    mesma_decisao=atual and atual.get('decisao')==dados['decisao']
+                    if not (mesmas_portas and mesma_decisao):
+                        if not self.confirmar_distincao_manual(dlg,dados,ignorar=(atual or {}).get('uuid')):
+                            return False
+                    if dlg.participar.isChecked() and atual and (motivo:=self._motivo_participacao(atual)):
+                        raise ValueError(motivo)
                 novo=self._salvar(tipo,dados,atual)
-                self._atualizar_rascunho_relacao(novo)
-                self.status.setText('Revisão salva. Marque a relação para reexecutar. Hipóteses anteriores preservam suas revisões.')
+                if tipo=='CONEXAO':self.finalizar_decisao_conexao(novo,incluir=dlg.participar.isChecked())
+                else:self._atualizar_rascunho_relacao(novo)
             def terminou(_):
                 self._editor=None
                 self.cancelar_captura(reabrir=False)
@@ -611,10 +635,18 @@ class TopologiaGIS(QScrollArea,HipotesesGIS,MapaGIS,RelacoesGIS):
             dlg.antes_salvar=salvar
             dlg.finished.connect(terminou)
             dlg.show()
+            return dlg,crs
+        def apos_carregar(dlg,crs):
+            if self._editor is not dlg:return
+            if iniciar_mapa:self.selecionar_no_editor(dlg,crs)
+            elif dlg.portas:self._destacar_tubos_editor(dlg,QgsCoordinateReferenceSystem(crs))
         if candidato and self.dados:
-            dialogo(self.dados['tubos'],[],self.dados['crs'])
+            apos_carregar(*dialogo(self.dados['tubos'],[],self.dados['crs']))
         else:
-            self._inventario_para_editar(lambda inventario:dialogo(*inventario))
+            aberta=[]
+            worker=self._inventario_para_editar(lambda inventario:aberta.append(dialogo(*inventario)))
+            if worker:
+                worker.finished.connect(lambda:QTimer.singleShot(0,lambda:apos_carregar(*aberta[0]) if aberta else None))
 
     def _registro_selecionado(self):
         i=self.participantes.currentItem()
@@ -823,7 +855,7 @@ class TopologiaGIS(QScrollArea,HipotesesGIS,MapaGIS,RelacoesGIS):
         self.mudar_resultados()
 
     def _rotulo_tubo(self,uid):
-        t=self.tubos.get(uid,{})
+        t=getattr(self,'tubos',{}).get(uid,{})
         return f"{t.get('id') or uid[:8]} · {t.get('camada','Fonte anterior')}"
 
     def _acompanhamento(self,r):
@@ -1043,7 +1075,8 @@ class TopologiaGIS(QScrollArea,HipotesesGIS,MapaGIS,RelacoesGIS):
                     'marcada no rascunho' if decisao['uuid'] in self._selecionados() else 'fora do rascunho'))
         if decisao.get('nota'):partes.append('Observação: '+decisao['nota'])
         hip=self.dados.get('hipotese')
-        partes.append('Hipótese: '+(hip['nome']+' · '+hip['rev'][:8] if hip else 'Execução temporária'))
+        partes.append(f"Execução dos indicadores · {self.dados['nome']} · {self.dados['uuid'][:8]}")
+        partes.append('Hipótese da execução · '+(hip['nome']+' · '+hip['rev'][:8] if hip else 'Temporária'))
         self.detalhes.setText(f"Página {self._pagina+1} · {len(self._lista_resultados)} resultados\n"+'\n'.join(partes))
 
     def _registro_resultado(self,indice):
@@ -1062,6 +1095,7 @@ class TopologiaGIS(QScrollArea,HipotesesGIS,MapaGIS,RelacoesGIS):
         r=self._registro_resultado(indice)
         if not r:return ()
         acoes=[('Enquadrar toda a extensão',lambda:self.destacar(aproximar=True,registros=[r],toda_extensao=True))]
+        acoes.append(('Abrir conexões do resultado…',lambda:self.abrir_conexoes_resultado(r=r)))
         if r.get('tipo') in CANDIDATAS:
             try:
                 motivo=self._motivo_edicao(self._registro_da_candidata(r))
@@ -1089,6 +1123,27 @@ class TopologiaGIS(QScrollArea,HipotesesGIS,MapaGIS,RelacoesGIS):
             acoes.append(('Alterar situação e observação…',lambda:self.anotar(r=r,escolher_situacao=True)))
         acoes.append(('Histórico do diagnóstico da execução',lambda:self._mostrar_historico(self._id_resultado(r))))
         return acoes
+
+    def abrir_conexoes_resultado(self,_checked=False,*,r=None):
+        r=r or self._selecionado()
+        if not r or self.central.ocupado():return
+        if r.get('tipo') in CANDIDATAS:
+            return self.abrir_conexao_da_candidata(r)
+        tubos=set(r.get('tubos',()))
+        componente=self.componentes.get(r.get('componente',r['uid']),{})
+        candidatos={u for u in componente.get('candidatas',()) if u not in self._por_candidata}
+        candidatas=[self._candidatas_tabela[u] for u in candidatos if u in self._candidatas_tabela]
+        relacoes=[x for x in self.registros.values() if x['tipo'] in ('CONEXAO','PIPE')
+                  and any(u in tubos for u,_ in x.get('portas',()))
+                  and not (x.get('excluido') or x.get('substituida_por'))]
+        if not (candidatas or relacoes):
+            self.status.setText('Nenhuma relação cadastrada ou candidata da execução envolve estes Pipes.')
+            return
+        opcoes={self._rotulo_relacao_mapa(x):x for x in (*relacoes,*candidatas)}
+        if len(opcoes)==1:return self.abrir_registro_mapa(next(iter(opcoes.values())))
+        nome,ok=QInputDialog.getItem(self,'Conexões relacionadas', 'Relação ou candidata',
+                                    sorted(opcoes),0,False)
+        if ok:self.abrir_registro_mapa(opcoes[nome])
 
     def destacar(self,checked=False,aproximar=False,registros=None,toda_extensao=None):
         if registros is None:registros=[self._selecionado()]

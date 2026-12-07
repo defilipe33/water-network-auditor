@@ -51,6 +51,8 @@ def validar_perfil(p):
     if p['modo']=='ATUALIZAR' and not str(p.get('modelo_destino','')).strip():
         raise ValueError('Identifique o modelo de destino para preparar uma atualização.')
     labels.validar_prefixos(p.get('prefixos',{}))
+    from .gestao_modelagem import validar_decisoes_pacote
+    validar_decisoes_pacote(p.get('decisoes_pipes',{}))
     return p
 
 
@@ -214,6 +216,9 @@ def _dependencias_excluidas(pipes,equipamentos,anexos,bloqueados,pendencias):
 
 def preparar(previa, pipes, nos, associacoes, configuracao, cancelar=None):
     perfil=validar_perfil(configuracao['perfil'])
+    from .omissoes_modelbuilder import conferir
+    previa,pipes,omissoes,pendencias_escopo=conferir(previa,pipes,associacoes,cancelar)
+    omitidos={r['uid'] for r in omissoes}
     m=previa['manifesto']
     tol=configuracao.get('tolerancia_m', .001)
     if _numero(tol) is None or not 0<=tol<=1:
@@ -221,6 +226,7 @@ def preparar(previa, pipes, nos, associacoes, configuracao, cancelar=None):
     inventario={r['uid']:r for r in previa['cadastro']}
     pipes,nos,pendencias,excluidos,substituidos=diagnosticar(previa,pipes,nos,tol,
         segmentar=configuracao.get('segmentar_aneis',False),correcoes=configuracao.get('correcoes'),cancelar=cancelar)
+    pendencias[:0]=pendencias_escopo
     aneis_segmentados=sorted(substituidos)
     from .inserir_equipamentos_modelbuilder import inserir
     pipes,complementos,falhas_insercao=inserir(previa,pipes,nos,perfil,tol,substituidos,cancelar)
@@ -295,6 +301,7 @@ def preparar(previa, pipes, nos, associacoes, configuracao, cancelar=None):
             pendencias.extend(dict(tipo='NO',uid=u,motivo='Coordenada compartilhada por identidades distintas. Use referências explícitas.',
                                    classe='TOPOLOGIA') for u in us)
     preparados=[]
+    divergencias_atividade=Counter()
     for p in pipes:
         verificar_cancelamento(cancelar)
         a,b=p['no_a'],p['no_b']
@@ -313,13 +320,23 @@ def preparar(previa, pipes, nos, associacoes, configuracao, cancelar=None):
                                    classe='ATRIBUTO'))
         if p.get('diametro_mm') is None:
             pendencias.append(dict(tipo='PIPE',uid=p['uid'],motivo='Diâmetro ou unidade de origem não informada.',classe='ATRIBUTO'))
+        atividade=p['atividade']
+        divergencia=('EM_GRAFO_INATIVO' if p.get('participacao')=='INCLUIDO' and atividade=='INATIVO' else
+                     'FORA_GRAFO_ATIVO' if p.get('participacao')=='NAO_INCLUIDO' and atividade=='ATIVO' else None)
+        if divergencia:divergencias_atividade[divergencia]+=1
         preparados.append(dict(p,**adicionais,WNA_LABEL=rotulos[p['uid']],mb_inicio=rotulos[a],mb_fim=rotulos[b],
                               label_no_A=rotulos[a],label_no_B=rotulos[b],
-                              mb_tipo_a=tipos_no[a],mb_tipo_b=tipos_no[b]))
+                              mb_tipo_a=tipos_no[a],mb_tipo_b=tipos_no[b],divergencia_atividade=divergencia))
         esperado.append(dict(tipo='PIPE',uid=p['uid'],label=rotulos[p['uid']],gis_id=p.get('gis_id'),orig_uid=p['original'],
             parte=p['parte'],inicio=p['inicio'],fim=p['fim'],no_a=a,no_b=b,
             comprimento_geom_m=p['comprimento_m'],comprimento_hid_m=adicionais.get('mb_comp_h'),diametro_mm=p.get('diametro_mm'),
-            atividade=p['atividade'],assinatura_geometria=digest(p['wkb'].hex())))
+            atividade=atividade,assinatura_geometria=digest(p['wkb'].hex())))
+    for k,n in divergencias_atividade.items():
+        texto=('na conectividade GIS com atividade Inativo' if k=='EM_GRAFO_INATIVO' else
+               'fora da conectividade GIS com atividade Ativo')
+        pendencias.append(dict(tipo='PIPE',uid=None,classe='ESCOPO',gravidade='AVISO',codigo=k,
+            motivo=f'{n} Pipes ou segmentos {texto}.',
+            solucao='Confirme a configuração pretendida na hipótese GIS e na alternativa do WaterGEMS.'))
     chaves={r['uid'] for r in esperado}
     chaves_labels={r['label'].casefold() for r in esperado}
     if len(chaves)!=len(esperado) or len(chaves_labels)!=len(esperado):
@@ -350,6 +367,8 @@ def preparar(previa, pipes, nos, associacoes, configuracao, cancelar=None):
             else:
                 eq=e['uid']
                 assoc.append(dict(a,elemento_uid=eq,tipo_elemento=tipo_por_uid[eq],label_previsto=rotulos[eq]))
+        elif u in omitidos:
+            assoc.append(dict(a,situacao_participacao='OMITIDO_PELO_PERFIL',label_previsto=None))
         elif u in excluidos:
             assoc.append(dict(a,situacao_participacao='EXCLUIDO_EXPORTACAO',label_previsto=None))
         else:
@@ -405,6 +424,7 @@ def preparar(previa, pipes, nos, associacoes, configuracao, cancelar=None):
               for t in dict.fromkeys([*PROPRIEDADES,*INVENTARIO,*cadastrados,*inventario_pendencias])]
     meta=dict(versao=VERSAO, projeto=m['projeto'],execucao=m['execucao'],hipotese=m.get('hipotese'),
               crs=m['crs'],tolerancia_m=tol,perfil=perfil,escopo=configuracao['escopo'],origens=m.get('origens',()),
+              referencia_perfil=configuracao.get('referencia_perfil'),
               cadastro_rev=m.get('modelo_cadastral_rev'),assinatura_topologia=m['assinatura_topologia_exportavel'],
               quantidades=quantidades,pendencias=dict(Counter(p['classe'] for p in pendencias)),
               cobertura=cobertura,inventario_equipamentos=inventario_eq,
@@ -413,7 +433,9 @@ def preparar(previa, pipes, nos, associacoes, configuracao, cancelar=None):
               correcoes=[{k:r.get(k) for k in ('uuid','rev','elemento_uid','estado','operacao','fracao','no_intermediario')}
                          for r in (configuracao.get('correcoes') or {}).values()],
               estado='EXPORTACAO_PARCIAL' if excluidos else 'EXPORTADO_COM_PENDENCIAS' if pendencias else 'EXPORTADO',
-              incompleto=bool(excluidos or m.get('lacunas')),excluidos=sorted(excluidos),
+              incompleto=bool(excluidos or omissoes or m.get('lacunas')),excluidos=sorted(excluidos),
+              omissoes_perfil=omissoes,escopo_reduzido_pelo_perfil=bool(omissoes),
+              divergencias_atividade=dict(divergencias_atividade),
               aneis_segmentados=aneis_segmentados,segmentos_substituidos=sorted(substituidos),
               gravidades=dict(Counter(r['gravidade'] for r in pendencias)),
               conectividade='REFERENCIAS_START_STOP',aceita_exclusao=False,
@@ -423,11 +445,14 @@ def preparar(previa, pipes, nos, associacoes, configuracao, cancelar=None):
 
 def arquivos(pasta, esperado, pendencias, meta, csv, cancelar):
     import csv as leitor
+    from .omissoes_modelbuilder import CAMPOS as CAMPOS_OMISSAO
+    from .cadastro_exportavel import ATIVIDADE_MODELBLDR
 
     csv(pasta,'WNA_TOPOLOGIA_ESPERADA',COLUNAS_ESPERADO,esperado,cancelar)
     with (pasta/'WNA_TOPOLOGIA_ESPERADA.csv').open(newline='',encoding='utf-8-sig') as arq:
         assinatura_csv=digest(list(leitor.DictReader(arq)))
     csv(pasta,'WNA_PENDENCIAS_MODELBUILDER',COLUNAS_PENDENCIA,pendencias,cancelar)
+    csv(pasta,'WNA_PIPES_OMITIDOS',CAMPOS_OMISSAO,meta.get('omissoes_perfil',()),cancelar)
     csv(pasta,'WNA_COBERTURA_MODELBUILDER',('tipo','cadastrados','associados','preparados','pendentes','exportaveis','exportados','situacao'),
         meta.get('cobertura',()),cancelar)
     csv(pasta,'WNA_COBERTURA_EQUIPAMENTOS',('uid','categoria','categoria_gis','id_gis','label','associado','situacao','motivos'),
@@ -436,8 +461,8 @@ def arquivos(pasta, esperado, pendencias, meta, csv, cancelar):
         meta.get('vinculos_equipamentos',()),cancelar)
     csv(pasta,'WNA_COMPOSICOES_BOOSTER',('uid','id_gis','label','composicao','situacao'),meta.get('composicoes_booster',()),cancelar)
     csv(pasta,'MODELO_CONFERENCIA_WATERGEMS',COLUNAS_EVIDENCIA,(),cancelar)
-    csv(pasta,'WNA_ATIVIDADE_PRETENDIDA',('tipo','uid','label','atividade'),
-        (r for r in esperado if r['tipo']=='PIPE'),cancelar)
+    csv(pasta,'WNA_ATIVIDADE_PRETENDIDA',('tipo','uid','label','atividade','WNA_ATV_MB'),
+        (dict(r,WNA_ATV_MB=ATIVIDADE_MODELBLDR.get(r['atividade'])) for r in esperado if r['tipo']=='PIPE'),cancelar)
     ativos=defaultdict(list)
     for r in esperado:
         verificar_cancelamento(cancelar)
@@ -463,7 +488,8 @@ def arquivos(pasta, esperado, pendencias, meta, csv, cancelar):
         'ude':{'WNA_UID':'Texto; 24 caracteres hexadecimais','WNA_LABEL':'Texto; até 32 caracteres',
                'WNA_ID_GIS':'Texto; preserve zero, vazio e zeros à esquerda'},
         'opcoes':{'criar_nos_ausentes':False,'conectividade_espacial':False,'remover_ausentes':False},
-        'atividade':'Utilize uma alternativa explícita. WNA_ATIVO é atividade pretendida.',
+        'atividade':'WNA_ATIVO contém o texto legado. WNA_ATV_MB contém 1, 0 ou NULL para a atividade pretendida. '
+                    'Use as minutas WNA_UID e aplique as decisões a uma alternativa explícita.',
     })
     (pasta/'MODELBUILDER.json').write_text(json.dumps(meta,ensure_ascii=False,indent=2),encoding='utf-8')
     (pasta/'IMPORTAR_NO_MODELBUILDER.txt').write_text(

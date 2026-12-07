@@ -61,6 +61,7 @@ class HipotesesGIS:
     def descartar_edicao(self):
         if self._editor is not None:self._editor.reject()
         if self._edicao_limpa is None:return
+        self.limpar_desfazer_marcacao()
         self._edicao_preservada=None
         if self._hip_ativa and self._hip_ativa.get('formato')==hg.FORMATO:
             self._aplicar(self._hip_ativa)
@@ -162,6 +163,7 @@ class HipotesesGIS:
     def _aplicar(self,hip):
         pinos=hg.resolver_vinculos(hip,self._por_revisao)
         modelo=self._revisao_operacional(hip)
+        self.limpar_desfazer_marcacao()
         self._hip_ativa=hip
         self._pinos=pinos
         config=hip['configuracao']
@@ -192,6 +194,7 @@ class HipotesesGIS:
             self._com_erro(lambda:self._aplicar(hip))
         else:
             self._hip_ativa=hip
+            self.limpar_desfazer_marcacao()
             self._pinos={}
             self._listar_redes(self._revisao())
             self.atualizar_complementos(escolhidos=())

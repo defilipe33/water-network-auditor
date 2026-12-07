@@ -85,18 +85,22 @@ def ler(preparacao, cancelar=None, etapa=lambda *_:None, *, cadastro=None):
         categoria = fonte['categoria']
         mapeamento = fonte['campos_mapeados']
         inventario = inventarios.get(categoria, areas if categoria in AREAS else equipamentos)
+        campos=snapshot.fields()
+        if cadastro is not None:
+            contagem=cadastro.setdefault(fonte['uid'],dict(lidas=0,descartes=[]))
+            contagem['campos_originais']={c.name():dict(tipo=int(c.type()),tipo_provedor=c.typeName(),
+                subtipo=int(c.subType()),largura=c.length(),precisao=c.precision()) for c in campos}
         descartadas = 0
         for f in snapshot.getFeatures(req):
             verificar_cancelamento(cancelar)
             geom = f.geometry()
             if cadastro is not None:
-                contagem=cadastro.setdefault(fonte['uid'],dict(lidas=0,descartes=[]))
                 contagem['lidas']+=1
             if geom.isEmpty() or not geom.isGeosValid():
                 descartadas += 1
                 if cadastro is not None:contagem['descartes'].append(dict(fid=f.id(),motivo='Geometria inválida ou vazia'))
                 continue
-            atributos = {campo.name():valor_python(f[campo.name()]) for campo in snapshot.fields()}
+            atributos = {campo.name():valor_python(f[campo.name()]) for campo in campos}
             marca = marca_feicao(fonte['origem_estavel'],atributos,geom)
             duplicadas[marca] += 1
             feicao = f'{marca}_{duplicadas[marca]}'

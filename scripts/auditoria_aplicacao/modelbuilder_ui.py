@@ -74,6 +74,7 @@ class AssistenteModelBuilder(QDialog):
         self.pacote_exportado=None
         self.previa=previa
         self.perfis=_revisoes(pagina,'MODELBUILDER_PERFIL')
+        self.decisoes_pacote={}
         self.conjuntos={u:r for u,r in _revisoes(pagina,'CONJUNTO_WG').items() if not r.get('arquivado') and
                         r['topologia_uid']==previa['manifesto']['execucao']}
         self.escopo_chaves=None
@@ -96,7 +97,8 @@ class AssistenteModelBuilder(QDialog):
             f"{totais['conexoes_aplicadas']} conexões aplicadas · {totais['complementares']} Pipes complementares"))
         self.escopo=_combo((('Cadastro completo','COMPLETO'),('Participantes da hipótese','HIPOTESE'),
             ('Rede alcançável pelas origens selecionadas','ALCANCAVEL'),('Corredores calculados','CORREDORES'),
-            ('Blocos calculados','BLOCOS'),('Áreas cadastradas','AREAS'),('Conjuntos personalizados','CONJUNTOS')))
+            ('Blocos calculados','BLOCOS'),('Áreas cadastradas','AREAS'),('Conjuntos personalizados','CONJUNTOS'),
+            ('Tubulações selecionadas no mapa','MAPA')))
         form=formulario(selecao)
         form.addRow('Escopo',self.escopo)
         self.escopo.currentIndexChanged.connect(self._mudar_escopo)
@@ -170,7 +172,7 @@ class AssistenteModelBuilder(QDialog):
         f=formulario(etapa3)
         f.addRow('Atividade pretendida',self.atividade)
         botao(etapa3,'Incluir conjuntos salvos…',self.escolher_conjuntos)
-        botao(etapa3,'Gerenciar utilização das tubulações…',lambda:self._acao(self.gerenciar_pipes))
+        botao(etapa3,'Gerenciar participação das tubulações…',lambda:self._acao(self.gerenciar_pipes))
         etapa3.addWidget(aviso('A regra de atividade é independente do alcance. As exceções por Pipe físico continuam aplicáveis.'))
         etapa3.addStretch()
         final=self._aba('Validação e exportação')
@@ -312,6 +314,8 @@ class AssistenteModelBuilder(QDialog):
     def _mudar_escopo(self,*_):
         self.escopo_chaves=None
         self.escolher_escopo_b.setVisible(self.escopo.currentData() not in ('COMPLETO','HIPOTESE'))
+        self.escolher_escopo_b.setText('Selecionar tubulações no mapa' if self.escopo.currentData()=='MAPA'
+                                     else 'Escolher elementos do escopo…')
         self.selecao_resumo.setText('Confira os elementos e os conjuntos quando mudar o escopo.')
 
     def _ultimo_destino(self):
@@ -395,7 +399,8 @@ class AssistenteModelBuilder(QDialog):
         return mb.validar_perfil(dict(versao=mb.VERSAO,nome=self.nome.text().strip(),destino=self.destino.currentData(),
             modo=self.modo.currentData(),modelo_destino=self.modelo.text().strip(),tipos=[t for t,b in self.tipos.items()
             if b.isChecked()],campos=campos,politica_remocao='PRESERVAR',preservar_label=self.preservar_label.isChecked(),
-            prefixos={t:w.text().strip() for t,w in self.prefixos.items()}))
+            prefixos={t:w.text().strip() for t,w in self.prefixos.items()},
+            decisoes_pipes=self.decisoes_pacote))
 
     def _salvar_perfil(self):
         d=dict(self._perfil(),opcoes=dict(escopo=self.escopo.currentData(),formato=self.formato.currentData(),
@@ -414,12 +419,15 @@ class AssistenteModelBuilder(QDialog):
             idx=self.perfis_combo.count()-1
         self.perfis_combo.setCurrentIndex(idx)
         self.status.setText('Perfil salvo · revisão '+r['rev'][:8])
+        return r
 
     def _aplicar_perfil(self,*_):
         r=self.perfis.get(self.perfis_combo.currentData())
         if r:self._preencher_perfil(r)
+        else:self.decisoes_pacote={}
 
     def _preencher_perfil(self,r):
+        self.decisoes_pacote=dict(r.get('decisoes_pipes',{}))
         self.nome.setText(r['nome'])
         self.destino.setCurrentIndex(self.destino.findData(r['destino']))
         self.modo.setCurrentIndex(self.modo.findData(r['modo']))
@@ -469,6 +477,15 @@ class AssistenteModelBuilder(QDialog):
 
     def _escolher_escopo(self):
         modo=self.escopo.currentData()
+        if modo=='MAPA':
+            from .captura_modelagem_ui import selecionar_pipes
+            anteriores={p['original'] for p in self.previa['pipes'] if ('PIPE',p['uid']) in (self.escopo_chaves or ())}
+            def mostrar(chaves):
+                self.escopo_chaves=chaves
+                self.invalidar_validacao()
+                self.selecao_resumo.setText(f'{len(chaves)} Pipes ou segmentos selecionados no mapa.')
+            selecionar_pipes(self.pagina,self,self.previa['pipes'],mostrar,anteriores=anteriores)
+            return
         macro=self.pagina.macro_integral or {}
         d=self.pagina.dados or {}
         if modo in ('CORREDORES','BLOCOS'):
@@ -534,6 +551,8 @@ class AssistenteModelBuilder(QDialog):
         cfg=dict(perfil=perfil,escopo=self.escopo.currentData(),tolerancia_m=self.tolerancia.value(),
                  segmentar_aneis=self.aneis.isChecked(),
                  correcoes=correcao.do_pacote(self._correcoes(),self.foto['uuid']))
+        if r:=self.perfis.get(self.perfis_combo.currentData()):
+            cfg['referencia_perfil']={k:r[k] for k in ('uuid','rev')}
         anterior=self.anterior.text()
         observado=self.observado.text()
         if perfil['modo']=='ATUALIZAR' and not anterior:
@@ -612,7 +631,8 @@ class AssistenteModelBuilder(QDialog):
                 return
             self._pendencias,m=rs
             self._validado=(assinatura,m)
-            self._conferir_observacoes(assinatura,cfg['escopo']=='COMPLETO' and 'PIPE' in cfg['perfil']['tipos'],dados)
+            self._conferir_observacoes(assinatura,cfg['escopo']=='COMPLETO' and 'PIPE' in cfg['perfil']['tipos']
+                                      and not m.get('omissoes_perfil'),dados)
             self._listar_pendencias()
             inventario=getattr(self,'_gerenciador_equipamentos',None)
             if inventario is not None and not sip.isdeleted(inventario):inventario.atualizar_tabela()
@@ -623,7 +643,9 @@ class AssistenteModelBuilder(QDialog):
             todos=self._correcoes(todas=True)
             obs=self._observacoes_correcao()
             n=len(correcao.fila(self.foto,self._pendencias,todos,obs))
-            self.status.setText(preparados+'\n'+cont+f' · {n} pendências críticas na fila')
+            omitidos=len(m.get('omissoes_perfil',()))
+            self.status.setText(preparados+'\n'+cont+f' · {n} pendências críticas na fila'
+                                +(f' · {omitidos} Pipes/segmentos omitidos pelo perfil' if omitidos else ''))
             janela=getattr(self,'_dialogo_correcao',None)
             if janela is not None and not sip.isdeleted(janela):
                 janela.atualizar(self._pendencias,todos)
@@ -778,6 +800,7 @@ class AssistenteModelBuilder(QDialog):
         perfil=dict(self._perfil(),opcoes=dict(escopo='COMPLETO',formato=self.formato.currentData(),
             tolerancia=self.tolerancia.value(),atividade=self.atividade.currentData(),aneis=self.aneis.isChecked(),
             anterior=self.anterior.text(),observado=self.observado.text()))
+        perfil_ativo=self.perfis_combo.currentData()
         regra=self.previa['manifesto']['regra_atividade']
         pasta=self.destino_pacote.text()
         if not central.abrir_conectividade(para_estrutura=True):
@@ -790,6 +813,8 @@ class AssistenteModelBuilder(QDialog):
             if (central.projetos.atual() or {}).get('uuid')!=p['uuid']:return
             if not central.abrir_estrutura(foto=foto):return
             def configurar(novo):
+                if perfil_ativo and (i:=novo.perfis_combo.findData(perfil_ativo))>=0:
+                    novo.perfis_combo.setCurrentIndex(i)
                 novo._preencher_perfil(perfil)
                 novo.destino_pacote.setText(pasta)
                 novo.tabs.setCurrentIndex(3)

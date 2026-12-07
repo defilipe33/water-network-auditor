@@ -157,7 +157,7 @@ class EditorProposta(QDialog):
                          geometrias_rede={u:self.tubos[u].get('wkb') or bytes(self.tubos[u]['geom'].asWkb()).hex()
                                            for u,_ in self.portas})
             novo = self.pagina._salvar('PIPE',dados,self.anterior)
-            self.pagina._atualizar_rascunho_relacao(novo,incluir=self.participar.isChecked())
+            self.pagina.finalizar_decisao_conexao(novo,incluir=self.participar.isChecked())
         except (KeyError,ValueError,OSError,RuntimeError,__import__('sqlite3').Error) as erro:
             self.info.setText(str(erro))
             return

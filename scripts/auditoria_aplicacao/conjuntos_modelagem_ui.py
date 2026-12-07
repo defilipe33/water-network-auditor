@@ -51,6 +51,7 @@ class CatalogoConjuntos(QDialog):
         self.detalhe=aviso()
         v.addWidget(self.detalhe)
         botao(v,'Criar conjunto…',lambda:self.editar())
+        botao(v,'Selecionar tubulações no mapa para criar conjunto…',self.criar_pelo_mapa)
         botao(v,'Preparar Selection Sets para WaterGEMS…',self.exportar_todos)
         botao(v,'Exportar cadastro completo com conjuntos…',lambda:self.exportar_todos(completo=True))
         botao(v,'Fechar',self.reject)
@@ -59,6 +60,13 @@ class CatalogoConjuntos(QDialog):
         self.tabela.currentCellChanged.connect(self.detalhar)
         navegar_registros(self.tabela,self.localizar,self.menu,pagina.central.mapa.limpar)
         self._carregar()
+
+    def criar_pelo_mapa(self):
+        from .captura_modelagem_ui import selecionar_pipes
+        if self.pagina.central.ocupado():return
+        def compor(chaves):
+            if chaves:self._formulario(None,False,chaves,'PERSONALIZADOS',{'modo':'Seleção direta no mapa'},'MANUAL')
+        selecionar_pipes(self.pagina,self,self.previa['pipes'],compor)
 
     def _base(self,criar=False):
         if self.pagina._projeto()['uuid']!=self.projeto['uuid'] or self.pagina.foto is not self.foto:

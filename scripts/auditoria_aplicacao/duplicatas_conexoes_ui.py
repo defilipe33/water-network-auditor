@@ -21,18 +21,20 @@ def _opcoes(registros):
 
 
 class DuplicatasConexoesUI:
-    def confirmar_distincao_manual(self,editor,dados):
+    def confirmar_distincao_manual(self,editor,dados,*,ignorar=None):
         tol=self.tolerancia.value()
         crs=QgsCoordinateReferenceSystem(dados['crs_rede'])
         mesmo_crs=self.dados and QgsCoordinateReferenceSystem(self.dados['crs'])==crs
-        candidatas=self._candidatas_tabela.values() if mesmo_crs else ()
-        conhecidas=[r for r in self.registros.values() if not r.get('crs_rede') or
-                    QgsCoordinateReferenceSystem(r['crs_rede'])==crs]
+        candidatas=[r for r in self._candidatas_tabela.values() if r['uid']!=dados.get('candidata_origem')] if mesmo_crs else ()
+        conhecidas=[r for r in self.registros.values() if r['uuid']!=ignorar and
+                    (not r.get('crs_rede') or QgsCoordinateReferenceSystem(r['crs_rede'])==crs)]
         encontrados=equivalentes(dados,conhecidas,candidatas,editor.tubos,tol)
         if not encontrados:return True
         janela=QMessageBox(editor)
         janela.setWindowTitle('Conexão equivalente encontrada')
-        janela.setText(f'{len(encontrados)} registro(s) com as mesmas partes e posições compatíveis.')
+        conflito=any({x.get('decisao'),dados['decisao']}=={'CONFIRMADA','SEPARADA'} for x in encontrados)
+        janela.setText(f'{len(encontrados)} registro(s) com as mesmas partes e posições compatíveis.'+
+                       (' Há interpretações de conexão e separação para as mesmas referências.' if conflito else ''))
         abrir=janela.addButton('Abrir conexão existente',QMessageBox.ActionRole)
         distinta=janela.addButton('Criar relação distinta com justificativa',QMessageBox.ActionRole)
         janela.addButton(QMessageBox.Cancel)
@@ -42,7 +44,7 @@ class DuplicatasConexoesUI:
             nome,ok=QInputDialog.getItem(editor,'Conexões equivalentes','Registro',list(opcoes),0,False)
             if ok:
                 editor.reject()
-                QTimer.singleShot(0,lambda:self.conferir_conexao(opcoes[nome]))
+                QTimer.singleShot(0,lambda:self.abrir_registro_mapa(opcoes[nome]))
         elif janela.clickedButton()==distinta:
             motivo,ok=QInputDialog.getText(editor,'Conexão distinta','Qual diferença técnica deve ser registrada?')
             if ok and motivo.strip():

@@ -1,11 +1,11 @@
 """Edição cartográfica do uso de Pipes e dos vínculos de equipamentos."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 import json
 import sqlite3
 
 from qgis.PyQt import sip
-from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtCore import QItemSelection, QItemSelectionModel, Qt
 from qgis.PyQt.QtWidgets import (QAbstractItemView,QCheckBox,QComboBox,QDialog,QDoubleSpinBox,QHBoxLayout,
     QInputDialog,QLineEdit,QMessageBox,QVBoxLayout)
 from qgis.core import QgsGeometry,QgsPointXY
@@ -13,7 +13,7 @@ from qgis.core import QgsGeometry,QgsPointXY
 from . import gestao_modelagem as gm
 from . import persistencia_grafo_gis as pg
 from .investigacao_gis import geometria
-from .mapa_topologia_gis import IndiceSelecao,_transformar,escolher
+from .captura_modelagem_ui import capturar
 from .modelo_gis import identificar,revisoes
 from .modelo_gis_ui import aviso,botao,formulario
 from .tabelas_topologia_gis import TabelaGIS
@@ -80,31 +80,18 @@ class EdicaoModelagem(QDialog):
         rs=pg.revisoes(self.pagina._complementos(),self.projeto,self.uid,tipo=self.tipo)
         return rs[-2]['itens'] if len(rs)>1 else {}
 
-    def escolher_mapa(self,elementos,receber,*,muitos=False):
-        d=self.pagina
-        referencias=[dict(r,wkb=r['wkb'].hex()) if isinstance(r.get('wkb'),bytes) else r for r in elementos]
-        def pronto(indice):
-            if sip.isdeleted(self):return
-            canvas=d.app.iface.mapCanvas()
-            crs=canvas.mapSettings().destinationCrs()
-            self.capturando=True
-            self.hide()
-            d._mensagem_captura('Clique nos Pipes. Botão direito conclui.' if muitos else 'Clique no elemento ou posição. Esc cancela.')
-            def voltar():
-                if not sip.isdeleted(self):
-                    self.capturando=False
-                    self.show()
-                    self.raise_()
-            def clique(p,sair):
-                g=_transformar(QgsGeometry.fromPointXY(p),crs,d.crs_foto)
-                outro=_transformar(QgsGeometry.fromPointXY(QgsPointXY(p.x()+8*canvas.mapUnitsPerPixel(),p.y())),crs,d.crs_foto)
-                alvo=escolher(d,indice.consultar(g,max(.001,abs(g.asPoint().distance(outro.asPoint())))),
-                              lambda r:f"{gm.nome(r[2])} · {r[2].get('camada','')} · {r[1][:8]}")
-                if alvo:
-                    receber(alvo[2],g)
-                    if not muitos:sair(True)
-            if not d.iniciar_ferramenta(clique,voltar,voltar):voltar()
-        d._tarefa_cartografica('Indexando elementos para seleção no mapa',lambda p,_:IndiceSelecao(referencias,p),pronto)
+    def escolher_mapa(self,elementos,receber):
+        capturar(self.pagina,self,elementos,self.pagina.crs_foto,lambda rs,g:receber(rs[0],g),
+                 rotulo=self._rotulo_mapa,mensagem='Clique no elemento ou na posição. Esc cancela.',
+                 iniciar=lambda:setattr(self,'capturando',True),
+                 concluir=self._fim_captura,cancelar=self._fim_captura)
+
+    def _fim_captura(self):
+        self.capturando=False
+
+    @staticmethod
+    def _rotulo_mapa(p):
+        return f"{gm.nome(p)} · {p.get('camada','')} · {p['uid'][:10]}"
 
     def closeEvent(self,evento):
         if self.capturando:self.pagina.cancelar_captura(reabrir=False)
@@ -112,44 +99,71 @@ class EdicaoModelagem(QDialog):
 
 
 class UsoPipes(EdicaoModelagem):
+    POR_PAGINA=100
+
     def __init__(self,assistente):
-        super().__init__(assistente,gm.USO,'Gerenciar utilização das tubulações')
+        super().__init__(assistente,gm.USO,'Gerenciar participação das tubulações')
         self.pipes=assistente.previa['pipes']
         self.todos={p['uid']:p for p in self.pipes}
         self.adicionados=set()
         self.linhas=[]
+        self.selecao=set()
+        self.pagina_lista=0
+        self.total_lista=0
         v=self.v
-        v.addWidget(aviso('Função, atividade pretendida e participação na hipótese são decisões independentes.'))
+        v.addWidget(aviso('Conectividade pertence à hipótese. Exportação e atividade pertencem ao perfil ModelBuilder. '
+                         'As opções Sem alterar preservam as decisões anteriores.'))
         self.pesquisa=QLineEdit()
         self.pesquisa.setPlaceholderText('Filtrar pelo ID GIS, Label, identidade ou camada')
         self.pesquisa.textChanged.connect(self.atualizar)
         v.addWidget(self.pesquisa)
-        self.segmento=QCheckBox('Registrar exceções de função e atividade por segmento')
+        self.segmento=QCheckBox('Registrar exceções de função, exportação e atividade por segmento')
         v.addWidget(self.segmento)
         self.segmento.toggled.connect(self.atualizar)
         faixa=QHBoxLayout()
         v.addLayout(faixa)
-        botao(faixa,'Adicionar pelo mapa',lambda:self.acao(self.mapa))
+        botao(faixa,'Selecionar tubulações no mapa',lambda:self.acao(self.mapa)).setObjectName('Principal')
+        botao(faixa,'Selecionar por retângulo',lambda:self.acao(lambda:self.mapa(retangulo=True)))
         botao(faixa,'Adicionar seleção QGIS',lambda:self.acao(self.selecao_qgis))
         botao(faixa,'Adicionar pelo filtro',lambda:self.acao(self.filtrar))
-        botao(faixa,'Destacar classificações',lambda:self.acao(self.destacar_classificacoes))
+        botao(faixa,'Adicionar por atributo…',lambda:self.acao(self.filtrar_atributo))
+        botao(faixa,'Adicionar conjunto…',lambda:self.acao(self.adicionar_conjunto))
         self.tabela=TabelaGIS()
         self.tabela.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        self.tabela.colunas(('ID GIS','Label','UID','Camada','Função','Atividade','Na hipótese',
-                             'Participação pretendida','Justificativa','Data / revisão'))
-        self.tabela.cellDoubleClicked.connect(lambda i,_:self.acao(lambda:self.destacar([self.linhas[i]])))
+        self.tabela.colunas(('ID GIS','Label','Camada','Na análise','Participação pretendida',
+                             'Exportar','Atividade pretendida','Função','Justificativa','UID','Data / revisão'))
+        self.tabela.setSortingEnabled(True)
+        self.tabela.horizontalHeader().setSortIndicator(0,Qt.AscendingOrder)
+        self.tabela.cellDoubleClicked.connect(lambda i,_:self.acao(lambda:self.destacar([self._uid_linha(i)])))
         self.tabela.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tabela.customContextMenuRequested.connect(self.menu)
+        self.tabela.itemSelectionChanged.connect(self._guardar_selecao)
         v.addWidget(self.tabela,1)
+        navegacao=QHBoxLayout()
+        v.addLayout(navegacao)
+        self.pagina_ant=botao(navegacao,'‹ Anterior',lambda:self.paginar(-1))
+        self.pagina_status=aviso()
+        navegacao.addWidget(self.pagina_status,1)
+        self.pagina_seg=botao(navegacao,'Próxima ›',lambda:self.paginar(1))
+        faixa=QHBoxLayout()
+        v.addLayout(faixa)
+        botao(faixa,'Inverter linhas selecionadas',self.inverter_selecao)
+        botao(faixa,'Limpar seleção',lambda:self._selecionar_chaves(set()))
+        botao(faixa,'Retirar linhas da lista',lambda:self.acao(self.retirar))
+        botao(faixa,'Destacar classificações',lambda:self.acao(self.destacar_classificacoes))
         f=formulario(v)
-        self.funcao=_combo((k,ROTULOS_USO[k]) for k in gm.FUNCOES)
-        self.atividade=_combo((k,ROTULOS_USO[k]) for k in gm.ATIVIDADES)
-        self.participacao=_combo((k,ROTULOS_USO[k]) for k in gm.PARTICIPACAO)
+        self.funcao=self._opcoes(gm.FUNCOES)
+        self.atividade=self._opcoes(gm.ATIVIDADES)
+        self.participacao=self._opcoes(gm.PARTICIPACAO)
+        self.exportacao=self._opcoes(gm.EXPORTACAO)
+        self.perfil_atual=aviso()
+        f.addRow('Perfil do pacote',self.perfil_atual)
         self.nota=QLineEdit()
         self.segmento.toggled.connect(self._trocar_modo)
         f.addRow('Função da seleção',self.funcao)
         f.addRow('Atividade pretendida',self.atividade)
         f.addRow('Participação pretendida',self.participacao)
+        f.addRow('Exportação no perfil',self.exportacao)
         f.addRow('Justificativa',self.nota)
         faixa=QHBoxLayout()
         v.addLayout(faixa)
@@ -158,6 +172,10 @@ class UsoPipes(EdicaoModelagem):
         botao(faixa,'Aplicar participação em hipótese derivada',lambda:self.acao(self.derivar))
         v.addWidget(self.status)
         self.atualizar()
+
+    @staticmethod
+    def _opcoes(valores):
+        return _combo(((None,'Sem alterar'),*((k,ROTULOS_USO[k]) for k in valores)))
 
     def _trocar_modo(self,ativo):
         if ativo:self.participacao.setCurrentIndex(0)
@@ -174,23 +192,72 @@ class UsoPipes(EdicaoModelagem):
     def atualizar(self,*_):
         if not hasattr(self,'tabela'):return
         ps=self._correspondencias()
-        chaves=(self.adicionados|self.itens.keys())&ps.keys()
-        self.linhas=sorted(chaves,key=lambda u:(gm.nome(ps[u]),u))[:500]
+        perfil=self.assistente.decisoes_pacote
+        chaves=(self.adicionados|self.itens.keys()|perfil.keys())&ps.keys()
+        atual=self.assistente.perfis.get(self.assistente.perfis_combo.currentData(),{})
+        self.perfil_atual.setText((atual['nome']+' · '+atual['rev'][:8]) if atual else
+                                 'Novo perfil · gravado ao alterar exportação ou atividade')
+        todos=sorted(chaves,key=lambda u:(gm.nome(ps[u]),u))
+        ultima=max(0,(len(todos)-1)//self.POR_PAGINA)
+        self.pagina_lista=min(max(0,self.pagina_lista),ultima)
+        inicio=self.pagina_lista*self.POR_PAGINA
+        self.linhas=todos[inicio:inicio+self.POR_PAGINA]
+        apresentados=defaultdict(list)
+        for p in self._com_decisoes()['pipes']:apresentados[self._chave(p)].append(p)
+        bloqueada=self.tabela.blockSignals(True)
+        self.tabela.setSortingEnabled(False)
         self.tabela.limpar()
         for u in self.linhas:
             p=ps[u]
             d=self.itens.get(u,{})
-            estados=[d.get('funcao') or p.get('funcao'),d.get('atividade') or p.get('atividade'),
-                     p['participacao'],d.get('participacao')]
-            self.tabela.inserir((p.get('gis_id'),p.get('label'),u,p.get('camada'),
-                *(ROTULOS_USO.get(v,v) for v in estados),
-                d.get('nota'),(self.revisao.get('data_utc','')[:16]+' · '+self.revisao.get('rev','')[:8]) if d else None))
-        ausentes=len(set(self.itens)-{p[k] for p in self.pipes for k in ('uid','original')})
-        self.status.setText(f'{len(self.linhas)} de {len(chaves)} correspondências · {len(self.itens)} decisões gravadas'
+            valores=apresentados[u]
+            def situacao_unica(campo,padrao=None):
+                opcoes={v.get(campo,padrao) for v in valores}
+                return next(iter(opcoes)) if len(opcoes)==1 else 'Misto'
+            e=perfil.get(u,{})
+            estados=[situacao_unica('participacao'),d.get('participacao'),situacao_unica('exportacao','INCLUIR'),
+                     situacao_unica('atividade'),situacao_unica('funcao')]
+            item=self.tabela.inserir((p.get('gis_id'),p.get('label'),p.get('camada'),
+                *(ROTULOS_USO.get(v,v) for v in estados),e.get('nota') or d.get('nota'),u,
+                ('Hipótese '+self.revisao.get('rev','')[:8] if d else '')+
+                (' · Perfil '+atual.get('rev','')[:8] if e else '')),u)
+            if u in self.selecao:self.tabela.selectionModel().select(
+                self.tabela.model().index(item.row(),0),QItemSelectionModel.Select|QItemSelectionModel.Rows)
+        self.tabela.setSortingEnabled(True)
+        self.linhas=[self._uid_linha(i) for i in range(self.tabela.rowCount())]
+        self.tabela.blockSignals(bloqueada)
+        self.pagina_ant.setEnabled(self.pagina_lista>0)
+        self.pagina_seg.setEnabled(self.pagina_lista<ultima)
+        self.total_lista=len(chaves)
+        self._indicar_selecao()
+        ausentes=len((self.itens.keys()|perfil.keys())-{p[k] for p in self.pipes for k in ('uid','original')})
+        self.status.setText(f'{len(chaves)} correspondências · {len(self.itens)} decisões da hipótese '
+                            f'· {len(perfil)} decisões do perfil'
                             + (f' · {ausentes} referências fora do inventário atual' if ausentes else ''))
 
+    def paginar(self,delta):
+        self.pagina_lista+=delta
+        self.atualizar()
+
+    def _indicar_selecao(self):
+        total=max(1,(self.total_lista+self.POR_PAGINA-1)//self.POR_PAGINA)
+        self.pagina_status.setText(f'Página {self.pagina_lista+1}/{total} · {len(self.selecao)} selecionados')
+
+    def _guardar_selecao(self):
+        exibidas={self._uid_linha(i) for i in range(self.tabela.rowCount())}
+        self.selecao.difference_update(exibidas)
+        self.selecao.update(i.data(Qt.UserRole) for i in self.tabela.selectionModel().selectedRows())
+        self._indicar_selecao()
+
+    def _uid_linha(self,i):
+        item=self.tabela.item(i,0)
+        return item.data(Qt.UserRole) if item else None
+
+    def _com_decisoes(self):
+        return gm.aplicar_perfil(gm.classificar(self.assistente.previa,self.revisao),self.assistente.decisoes_pacote)
+
     def _selecionados(self):
-        ids={self.linhas[i.row()] for i in self.tabela.selectionModel().selectedRows()}
+        ids=self.selecao & self._correspondencias().keys()
         if not ids:raise ValueError('Selecione um ou mais registros na tabela.')
         return ids
 
@@ -198,8 +265,53 @@ class UsoPipes(EdicaoModelagem):
         self.adicionados.update(chaves)
         self.atualizar()
 
-    def mapa(self):
-        self.escolher_mapa(self.pipes,lambda p,_:self.adicionar([self._chave(p)]),muitos=True)
+    def mapa(self,retangulo=False):
+        antigos=set(self.selecao)&self._correspondencias().keys()
+        escolhidos=set(antigos)
+        def iniciar():
+            self.capturando=True
+            if escolhidos:self.destacar(escolhidos,aproximar=False)
+        def escolher(rs,_):
+            chaves={self._chave(p) for p in rs}
+            if retangulo:escolhidos.update(chaves)
+            else:escolhidos.symmetric_difference_update(chaves)
+            self.destacar(escolhidos,aproximar=False)
+            dica=f' · {self._rotulo_mapa(rs[0])}' if not retangulo else ''
+            self.pagina._mensagem_captura(f'{len(escolhidos)} Pipes selecionados{dica}. '
+                'Botão direito conclui a seleção. Esc cancela.')
+        def concluir():
+            self._fim_captura()
+            self.pesquisa.clear()
+            self.adicionados.difference_update(antigos-escolhidos)
+            self.adicionados.update(escolhidos)
+            ps=self._correspondencias()
+            todas=sorted((self.adicionados|self.itens.keys()|self.assistente.decisoes_pacote.keys())&ps.keys(),
+                         key=lambda u:(gm.nome(ps[u]),u))
+            primeira=next((i for i,u in enumerate(todas) if u in escolhidos),0)
+            self.pagina_lista=primeira//self.POR_PAGINA
+            self._selecionar_chaves(escolhidos)
+            self.atualizar()
+            self.status.setText(f'{len(escolhidos)} Pipes selecionados no mapa. Escolha as decisões a gravar.')
+        def cancelar():
+            self._fim_captura()
+            self.destacar(antigos,aproximar=False)
+        modelo='Clique nos dois cantos opostos do retângulo.' if retangulo else 'Clique para adicionar ou retirar Pipes.'
+        nivel='segmentos derivados' if self.segmento.isChecked() else 'Pipes físicos completos'
+        capturar(self.pagina,self,self.pipes,self.pagina.crs_foto,escolher,rotulo=self._rotulo_mapa,
+                 mensagem=f'{nivel.capitalize()}. {modelo} Botão direito conclui. Esc cancela.',
+                 muitos=True,retangulo=retangulo,iniciar=iniciar,concluir=concluir,cancelar=cancelar)
+
+    def _selecionar_chaves(self,chaves):
+        self.selecao=set(chaves)
+        bloqueada=self.tabela.blockSignals(True)
+        modelo=self.tabela.model()
+        selecao=QItemSelection()
+        for i in range(self.tabela.rowCount()):
+            if self._uid_linha(i) in chaves:
+                selecao.select(modelo.index(i,0),modelo.index(i,self.tabela.columnCount()-1))
+        self.tabela.selectionModel().select(selecao,QItemSelectionModel.ClearAndSelect)
+        self.tabela.blockSignals(bloqueada)
+        self._indicar_selecao()
 
     def selecao_qgis(self):
         fontes=next((r['fontes'] for r in revisoes(self.assistente.projeto)
@@ -215,25 +327,130 @@ class UsoPipes(EdicaoModelagem):
         if not self.pesquisa.text().strip():raise ValueError('Digite um filtro antes de adicionar suas correspondências.')
         self.adicionar(self._correspondencias())
 
+    def filtrar_atributo(self):
+        atributos={r['uid']:r.get('atributos_originais') or {} for r in self.assistente.previa['cadastro']
+                   if r['categoria']=='PIPE'}
+        campos=sorted({c for valores in atributos.values() for c in valores})
+        if not campos:raise ValueError('O inventário não contém atributos de Pipe.')
+        campo,ok=QInputDialog.getItem(self,'Filtrar Pipes','Atributo',campos,editable=False)
+        if not ok:return
+        valor,ok=QInputDialog.getText(self,'Filtrar Pipes','Valor exato no atributo '+campo)
+        if ok:
+            self.adicionar(self._chave(p) for p in self.pipes
+                           if str(atributos.get(p['parte'],{}).get(campo,''))==valor)
+
+    def adicionar_conjunto(self):
+        from .seletor_multiplos import escolher
+        conjuntos=self.assistente.conjuntos
+        if not conjuntos:raise ValueError('Não há conjuntos disponíveis nesta execução.')
+        ids=escolher(self,'Selecionar conjuntos de Pipes',
+                     [(u,r['nome'],r['categoria']) for u,r in conjuntos.items()])
+        if not ids:return
+        uids={m['uid'] for u in ids for m in conjuntos[u]['membros'] if m['tipo']=='PIPE'}
+        self.adicionar(self._chave(p) for p in self.pipes if p['uid'] in uids)
+
+    def inverter_selecao(self):
+        modelo=self.tabela.selectionModel()
+        marcadas={i.row() for i in modelo.selectedRows()}
+        nova=QItemSelection()
+        for i in range(self.tabela.rowCount()):
+            if i not in marcadas:nova.select(self.tabela.model().index(i,0),
+                                            self.tabela.model().index(i,self.tabela.columnCount()-1))
+        modelo.select(nova,QItemSelectionModel.ClearAndSelect)
+
+    def retirar(self):
+        chaves=self._selecionados()
+        self.adicionados.difference_update(chaves)
+        self.selecao.difference_update(chaves)
+        self.atualizar()
+
+    def _salvar_perfil(self,itens):
+        a=self.assistente
+        anterior=a.decisoes_pacote
+        a.decisoes_pacote=itens
+        try:a._salvar_perfil()
+        except (ValueError,OSError,RuntimeError,sqlite3.Error):
+            a.decisoes_pacote=anterior
+            raise
+        a.invalidar_validacao()
+
     def gravar(self):
         fonte=self._correspondencias()
         itens=dict(self.itens)
-        for u in self._selecionados():
+        perfil=dict(self.assistente.decisoes_pacote)
+        funcao,participacao=self.funcao.currentData(),self.participacao.currentData()
+        exportacao,atividade=self.exportacao.currentData(),self.atividade.currentData()
+        nota=self.nota.text().strip()
+        selecionados=self._selecionados()
+        if len(selecionados)>1 and QMessageBox.question(self,'Gravar decisões dos Pipes',
+                f'Aplicar as opções escolhidas a {len(selecionados)} registros?',
+                QMessageBox.Yes|QMessageBox.Cancel,QMessageBox.Cancel)!=QMessageBox.Yes:return
+        for u in selecionados:
             p=fonte[u]
-            d=dict(original=p['original'],funcao=self.funcao.currentData(),atividade=self.atividade.currentData(),
-                   participacao=self.participacao.currentData(),nota=self.nota.text().strip())
-            if self.segmento.isChecked():d.update(parte=p['parte'],intervalo=[p['inicio'],p['fim']])
-            itens[u]=d
-        self.salvar_registro(itens)
+            ref=dict(original=p['original'])
+            if self.segmento.isChecked():ref.update(parte=p['parte'],intervalo=[p['inicio'],p['fim']])
+            if funcao or participacao:
+                d=itens.get(u,{})
+                itens[u]=dict(ref,funcao=funcao or d.get('funcao') or p.get('funcao') or 'A_DEFINIR',
+                    atividade=d.get('atividade','A_DEFINIR'),atividade_por_perfil=d.get('atividade_por_perfil',not d),
+                    participacao=participacao or d.get('participacao','MANTER'),nota=nota or d.get('nota',''))
+            if exportacao or atividade:
+                d=perfil.get(u,{})
+                perfil[u]=dict(ref,exportacao=exportacao or d.get('exportacao'),atividade=atividade or d.get('atividade'),
+                               nota=nota or d.get('nota',''))
+        if itens==self.itens and perfil==self.assistente.decisoes_pacote:
+            raise ValueError('Escolha quais decisões da seleção devem mudar.')
+        if perfil!=self.assistente.decisoes_pacote:self._salvar_perfil(perfil)
+        if itens!=self.itens:self.salvar_registro(itens)
         self.atualizar()
 
     def desfazer(self,reverter=False):
         ant=self.anterior() if reverter else {}
+        a=self.assistente
+        uid_perfil=a.perfis_combo.currentData()
+        rs=pg.revisoes(self.pagina._complementos(),self.projeto,uid_perfil,
+                       tipo='MODELBUILDER_PERFIL') if reverter and uid_perfil else ()
+        anteriores=rs[-2].get('decisoes_pipes',{}) if len(rs)>1 else {}
         itens=dict(self.itens)
+        perfil=dict(a.decisoes_pacote)
         for u in self._selecionados():
             if u in ant:itens[u]=ant[u]
             else:itens.pop(u,None)
-        self.salvar_registro(itens)
+            if u in anteriores:perfil[u]=anteriores[u]
+            else:perfil.pop(u,None)
+        if perfil!=a.decisoes_pacote:self._salvar_perfil(perfil)
+        if itens!=self.itens:self.salvar_registro(itens)
+        self.atualizar()
+
+    def reverter_campo(self,campo):
+        no_perfil=campo in ('atividade','exportacao')
+        a=self.assistente
+        if no_perfil:
+            uid=a.perfis_combo.currentData()
+            if not uid:raise ValueError('Escolha um perfil salvo para consultar suas decisões.')
+            tipo,chave='MODELBUILDER_PERFIL','decisoes_pipes'
+            atuais=a.decisoes_pacote
+        else:
+            uid,tipo,chave=self.uid,gm.USO,'itens'
+            atuais=self.itens
+        historico=pg.revisoes(self.pagina._complementos(),self.projeto,uid,tipo=tipo)
+        itens=dict(atuais)
+        fontes=self._correspondencias()
+        for u in self._selecionados():
+            if u not in itens:continue
+            d=dict(itens[u])
+            valor=d.get(campo)
+            padrao=('MANTER' if campo=='participacao' else (fontes[u].get('funcao') or 'A_DEFINIR')
+                    if campo=='funcao' else None)
+            anterior=next((v for r in reversed(historico[:-1])
+                           if (v:=r.get(chave,{}).get(u,{}).get(campo,padrao))!=valor),padrao)
+            if no_perfil and anterior is None:d.pop(campo,None)
+            else:d[campo]=anterior
+            if no_perfil and not (d.get('atividade') or d.get('exportacao')):itens.pop(u)
+            else:itens[u]=d
+        if itens==atuais:raise ValueError('A seleção já está na configuração anterior deste campo.')
+        if no_perfil:self._salvar_perfil(itens)
+        else:self.salvar_registro(itens)
         self.atualizar()
 
     def menu(self,ponto):
@@ -243,12 +460,17 @@ class UsoPipes(EdicaoModelagem):
                          ('Reverter decisão anterior',lambda:self.desfazer(True)),
                          ('Remover decisão atual',self.desfazer)):
             menu.addAction(texto,lambda _,f=fn:self.acao(f))
+        revert=menu.addMenu('Reverter uma decisão da seleção')
+        for campo,nome in (('atividade','Atividade pretendida'),('exportacao','Exportação no perfil'),
+                           ('participacao','Participação na análise'),('funcao','Função')):
+            revert.addAction(nome,lambda _,k=campo:self.acao(lambda:self.reverter_campo(k)))
         menu.exec_(self.tabela.viewport().mapToGlobal(ponto))
 
-    def destacar(self,chaves):
+    def destacar(self,chaves,aproximar=True):
         alvos=set(chaves)
+        geometrias=[g for p in self.pipes if self._chave(p) in alvos and (g:=linha(p))]
         self.pagina.central.mapa.destacar_investigacao(
-            [('tubo',linha(p)) for p in self.pipes if self._chave(p) in alvos],self.pagina.crs_foto,True)
+            [('tubo',QgsGeometry.collectGeometry(geometrias))] if geometrias else [],self.pagina.crs_foto,aproximar)
 
     def destacar_classificacoes(self):
         d=gm.classificar(self.assistente.previa,self.revisao)
@@ -257,7 +479,7 @@ class UsoPipes(EdicaoModelagem):
         self.status.setText('Azul · distribuição. Verde · adução. Laranja · recalque. Roxo · outra. Cinza · a definir.')
 
     def criar_conjuntos(self):
-        previa=gm.classificar(self.assistente.previa,self.revisao)
+        previa=self._com_decisoes()
         base=self.pagina._complementos(True)
         atuais=pg.vigentes(base,self.projeto)
         n=0
@@ -272,8 +494,13 @@ class UsoPipes(EdicaoModelagem):
         h=self.assistente.foto.get('hipotese')
         d=gm.hipoteses_de_uso(h,self.assistente.previa,self.itens)
         n=len(d['configuracao']['parametros'].get('pipes_excluidos',()))
+        associacoes=gm.consultar(self.assistente.previa['manifesto'],
+            pg.revisoes(self.pagina._complementos(),self.projeto))[gm.EQUIPAMENTOS]
+        p=gm.aplicar_associacoes(self.assistente.previa,associacoes)
+        efeitos=gm.impacto_participacao(self.assistente.foto,p,h['configuracao']['parametros'].get('pipes_excluidos',()),
+                                       d['configuracao']['parametros'].get('pipes_excluidos',()))
         if QMessageBox.question(self,'Criar hipótese derivada',
-            f'A nova hipótese terá {n} Pipes físicos explicitamente excluídos. Continuar?',
+            f'{efeitos}\n\nA nova hipótese terá {n} Pipes físicos explicitamente excluídos. Continuar?',
             QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
         r=pg.salvar_revisao(self.pagina._complementos(True),self.projeto,'HIPOTESE',d,
                             referencia=(h['uuid'],h['rev']))
@@ -308,7 +535,7 @@ class AssociarEquipamentos(EdicaoModelagem):
         acoes=QHBoxLayout()
         v.addLayout(acoes)
         botao(acoes,'Equipamento no mapa',lambda:self.acao(self.equipamento_mapa))
-        botao(acoes,'Pipe no mapa',lambda:self.acao(self.pipe_mapa))
+        botao(acoes,'Selecionar tubulação no mapa',lambda:self.acao(self.pipe_mapa))
         botao(acoes,'Pesquisar Pipe…',lambda:self.acao(self.pipe_lista))
         botao(acoes,'Ajustar posição no mapa',lambda:self.acao(lambda:self.pipe_mapa(True)))
         f=formulario(v)

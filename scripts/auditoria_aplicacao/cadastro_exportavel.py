@@ -17,14 +17,18 @@ from .topologia_derivada import preparar as materializar
 from .publicar_pasta_gis import publicar
 from .valores_exportacao_gis import normalizar
 from .destino_modelbuilder import nome_pacote, preparar as preparar_destino
+from .atributos_camadas_exportadas import CamposExportados, COLUNAS_REFERENCIA
 
 
 VERSAO=1
 ATIVIDADES=('ATIVO','INATIVO','A_DEFINIR')
+ATIVIDADE_MODELBLDR={'ATIVO':1,'INATIVO':0,'A_DEFINIR':None}
 PIPE_CAMPOS={k:v for k,v in PIPES.items() if k not in ('bloco','corredor','continuidade')}
 PIPE_CAMPOS.update(camada='camada', procedencia='proced', situacao='situacao',
                    participacao='particip', condicao_topologica='cond_topo', atividade='atividade',
-                   funcao='funcao',participacao_pretendida='part_prev',uso_pipe_rev='uso_rev')
+                   funcao='funcao',participacao_pretendida='part_prev',uso_pipe_rev='uso_rev',
+                   exportacao='exportar',decisao_perfil='dec_perfil',justificativa_exportacao='just_exp',
+                   divergencia_atividade='div_ativ')
 
 
 def _condicao(foto,origens,cancelar):
@@ -163,16 +167,33 @@ def preparar(foto,inventario,*,modo_atividade='A_DEFINIR',atividades=None,contag
 def validar_modelbuilder(previa,configuracao,*,selecoes=(),escopo=None,cancelar=None):
     from .modelbuilder_gis import preparar
     previa=_normalizar_previa(previa,cancelar)
-    selecoes=_selecoes_modelbuilder(previa,selecoes)
+    previa=_decisoes_pacote(previa,configuracao,cancelar)
+    selecoes=_selecoes_modelbuilder(previa,selecoes,escopo)
     pipes,nos,_,associacoes=conjuntos.preparar_exportacao(previa,selecoes,escopo=escopo,cancelar=cancelar)
     _,_,_,pendencias,meta=preparar(previa,pipes,nos,associacoes,dict(configuracao,validar=True),cancelar)
     return pendencias,meta
 
 
-def _selecoes_modelbuilder(previa,selecoes):
+def _decisoes_pacote(previa,configuracao,cancelar):
+    from .gestao_modelagem import aplicar_perfil
+    return aplicar_perfil(previa,configuracao['perfil'].get('decisoes_pipes',{}),cancelar)
+
+
+def _originais_da_feicao(r,cadastro):
+    direta=r.get('parte') or r.get('equipamento_uid') or r['uid']
+    if direta in cadastro:
+        return [cadastro[direta]]
+    return [cadastro[u] for u in dict.fromkeys(p[1] for p in r.get('portas',()) if p[0]=='J') if u in cadastro]
+
+
+def _atividade_mb(r):
+    return ATIVIDADE_MODELBLDR.get(r.get('WNA_ATIVO',r.get('atividade')))
+
+
+def _selecoes_modelbuilder(previa,selecoes,escopo):
     from .gestao_modelagem import selecoes_de_uso
     ids={r.get('uuid') for r in selecoes}
-    return (*selecoes,*(r for r in selecoes_de_uso(previa) if r['uuid'] not in ids))
+    return (*selecoes,*(r for r in selecoes_de_uso(previa,escopo) if r['uuid'] not in ids))
 
 
 def _normalizar_previa(previa,cancelar):
@@ -199,12 +220,13 @@ def exportar(previa,pasta,formato,cancelar=None,etapa=lambda *_:None,*,selecoes=
     if formato not in ('GPKG','ESRI Shapefile') and not (modelbuilder and formato=='CSV'):
         raise ValueError('Escolha GeoPackage ou Shapefile.')
     previa=_normalizar_previa(previa,cancelar)
+    if modelbuilder:previa=_decisoes_pacote(previa,modelbuilder,cancelar)
     m=dict(previa['manifesto'])
     destino=preparar_destino(Path(pasta),nome_saida or nome_pacote(m['execucao']))
     crs=osr.SpatialReference()
     if crs.SetFromUserInput(m['crs'])!=0:raise ValueError('CRS de exportação inválido.')
     if modelbuilder and not somente_conjuntos:
-        selecoes=_selecoes_modelbuilder(previa,selecoes)
+        selecoes=_selecoes_modelbuilder(previa,selecoes,escopo)
     pipes,nos,catalogo,associacoes=conjuntos.preparar_exportacao(
         previa,selecoes,somente_conjuntos=somente_conjuntos,escopo=escopo,cancelar=cancelar)
     catalogo=normalizar(catalogo,m['serializacao_pendencias'],'conjuntos')
@@ -239,6 +261,9 @@ def exportar(previa,pasta,formato,cancelar=None,etapa=lambda *_:None,*,selecoes=
             a['label_previsto']=rotulos.get(a['elemento_uid'])
             if a['tipo_elemento']=='EQUIPAMENTO':
                 a['situacao_participacao']='SOMENTE_INVENTARIO'
+    for r in chain(pipes,*pontos.values()):r['WNA_ATV_MB']=_atividade_mb(r)
+    pipe_campos['WNA_ATV_MB']='WNA_ATV_MB'
+    no_campos['WNA_ATV_MB']='WNA_ATV_MB'
     m.update(esquema_wna=conjuntos.VERSAO,conjuntos=len(catalogo),associacoes=len(associacoes),
              exportacao='SELECOES' if somente_conjuntos else 'CADASTRO_COMPLETO',
              elementos_exportados={'PIPE':len(pipes),'JUNCTION':len(nos)})
@@ -265,16 +290,28 @@ def exportar(previa,pasta,formato,cancelar=None,etapa=lambda *_:None,*,selecoes=
             camadas_auxiliares={nome:(ogr.wkbMultiPoint if nome.startswith('inventario_') else ogr.wkbMultiPolygon,rs)
                                 for nome,rs in grupos.items() if nome.isascii() and nome.replace('_','').isalnum()}
         ds=None
+        inventario={r['uid']:r for r in previa['cadastro']}
+        atributos={}
+        def feicoes(nome,tipo,campos,rs,*,tipos_reais=reais):
+            preservar=CamposExportados(nome,rs,lambda r:_originais_da_feicao(r,inventario),
+                (campos.values() if formato=='ESRI Shapefile' else campos),formato,m.get('fontes',{}),cancelar)
+            atributos[nome]=preservar
+            if formato!='CSV':
+                _vetor(saida,formato,nome,tipo,campos,rs,crs,cancelar,ds,reais=tipos_reais,
+                       inteiros=('WNA_ATV_MB',),atributos=preservar)
         try:
             if formato=='GPKG':ds=ogr.GetDriverByName(formato).CreateDataSource(str(gpkg))
-            if formato!='CSV':
-                _vetor(saida,formato,'pipes',ogr.wkbLineString,pipe_campos,pipes,crs,cancelar,ds,reais=reais)
-                for nome,linhas in pontos.items():
-                    _vetor(saida,formato,nome,ogr.wkbPoint,no_campos,linhas,crs,cancelar,ds,reais=reais)
-                for nome,(tipo,linhas) in camadas_auxiliares.items():
-                    _vetor(saida,formato,nome,tipo,campos_aux,linhas,crs,cancelar,ds)
+            feicoes('pipes',ogr.wkbLineString,pipe_campos,pipes)
+            for nome,linhas in pontos.items():
+                feicoes(nome,ogr.wkbPoint,no_campos,linhas)
+            for nome,(tipo,linhas) in camadas_auxiliares.items():
+                feicoes(nome,tipo,campos_aux,linhas)
         finally:
             if ds is not None:ds.Destroy()
+        referencias=[r for a in atributos.values() for r in a.referencias]
+        dicionario=[r for a in atributos.values() for r in a.dicionario()]
+        m['atributos_gis']=dict(colunas=len(dicionario),inventario='inventario_cadastral',
+                               referencias='WNA_REFERENCIAS_ATRIBUTOS',dicionario='WNA_DICIONARIO_ATRIBUTOS')
         tabelas={
             'inventario_cadastral':previa['cadastro'],
             'operacoes_topologicas':previa['operacoes'],
@@ -282,6 +319,8 @@ def exportar(previa,pasta,formato,cancelar=None,etapa=lambda *_:None,*,selecoes=
             'portas_junction':nos,
             'equipamentos_inventariados':eq_inventario,
             'areas_auxiliares':previa['areas'],
+            'referencias_atributos':referencias,
+            'dicionario_atributos':dicionario,
             'validacao': [m],
         }
         if somente_conjuntos:
@@ -299,13 +338,20 @@ def exportar(previa,pasta,formato,cancelar=None,etapa=lambda *_:None,*,selecoes=
                     for r in rs:
                         verificar_cancelamento(cancelar)
                         con.execute(f'INSERT INTO {nome} (uid,dados_json) VALUES (?,?)',
-                                    (r.get('uid',r.get('uuid')),json.dumps(r,ensure_ascii=False,allow_nan=False)))
+                                    (r.get('uid',r.get('uid_exportado',r.get('uuid'))),
+                                     json.dumps(r,ensure_ascii=False,allow_nan=False)))
                 _tabela_associacoes(con,catalogo,associacoes,cancelar)
         _csv(saida,'pipes',(*pipe_campos,'fontes','componente'),pipes,cancelar)
         for nome,linhas in pontos.items():
             _csv(saida,nome,(*no_campos,'xy','portas','equipamento_uid'),linhas,cancelar)
         _csv(saida,'inventario_cadastral',('uid','feicao','id','label','categoria','fontes','camada','atributos_originais'),
              tabelas['inventario_cadastral'],cancelar)
+        _csv(saida,'WNA_REFERENCIAS_ATRIBUTOS',COLUNAS_REFERENCIA,referencias,cancelar)
+        (saida/'WNA_DICIONARIO_ATRIBUTOS.json').write_text(json.dumps(dict(campos=dicionario,
+            atividade={'WNA_ATIVO':'Texto legado preservado','WNA_ATV_MB':ATIVIDADE_MODELBLDR},
+            inventario='inventario_cadastral.csv · valores JSON originais por uid_cadastro',
+            limitacoes='O inventário preserva o valor normalizado e o tipo de origem quando o campo usa armazenamento auxiliar.'),
+            ensure_ascii=False,indent=2,allow_nan=False),encoding='utf-8')
         (saida/'operacoes_topologicas.json').write_text(json.dumps(tabelas['operacoes_topologicas'],ensure_ascii=False),encoding='utf-8')
         _csv(saida,'WNA_CONJUNTOS',conjuntos.CATALOGO,catalogo,cancelar)
         _csv(saida,'WNA_ELEMENTO_CONJUNTO',conjuntos.COLUNAS,associacoes,cancelar)
@@ -333,7 +379,8 @@ def exportar(previa,pasta,formato,cancelar=None,etapa=lambda *_:None,*,selecoes=
             _csv(saida,'WNA_EQUIPAMENTOS_INVENTARIO',('uid','categoria','id','label','wkb','declaracoes',
                  'associacao_modelagem','associacao_invalida','atributos_originais'),eq_inventario,cancelar)
             _csv(saida,'WNA_DECISOES_PIPES',('uid','original','gis_id','funcao','atividade','participacao',
-                'participacao_pretendida','uso_pipe_rev','justificativa_uso'),(r for r in pipes if r.get('uso_pipe_rev')),cancelar)
+                'participacao_pretendida','uso_pipe_rev','justificativa_uso','exportacao','decisao_perfil','justificativa_exportacao'),
+                (r for r in pipes if r.get('uso_pipe_rev') or r.get('decisao_perfil')),cancelar)
             _csv(saida,'WNA_AREAS_INVENTARIO',('uid','categoria','id','label','wkb','fontes','atributos_originais'),
                  previa['areas'],cancelar)
         if formato=='ESRI Shapefile':
@@ -366,7 +413,7 @@ def _consultas(saida,catalogo,associacoes,cancelar):
 
     grupos=defaultdict(list)
     for r in associacoes:
-        if r['situacao_participacao'] not in ('EXCLUIDO_EXPORTACAO','SOMENTE_INVENTARIO'):
+        if r['situacao_participacao'] not in ('EXCLUIDO_EXPORTACAO','SOMENTE_INVENTARIO','OMITIDO_PELO_PERFIL'):
             grupos[r['conjunto_uid'],r['tipo_elemento']].append(r['elemento_uid'])
     pasta=saida/'MINUTAS_QUERIES'
     pasta.mkdir()

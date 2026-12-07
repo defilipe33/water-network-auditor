@@ -1,6 +1,6 @@
 """Edição, participação e histórico do cadastro complementar GIS."""
 
-from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtCore import QItemSelection, QItemSelectionModel, QModelIndex, Qt
 from collections import Counter
 import sqlite3
 
@@ -13,6 +13,8 @@ from .modelo_gis_ui import aviso, botao, expansivel
 from .navegacao_cartografica import navegar_registros
 from .revisao_sequencial_gis import RevisaoSequencialGIS
 from .duplicatas_conexoes_ui import DuplicatasConexoesUI
+from .conferencia_conexoes_gis import ConferenciaConexoes, ROTULOS as ESTADOS_EXECUCAO
+from .topologia_gis_marcacao_ui import MarcacaoConexoesGIS
 
 
 CANDIDATAS = ('CONEXAO_T', 'CRUZAMENTO', 'EXTREMIDADES_PROXIMAS')
@@ -32,23 +34,28 @@ TIPOS_CONEXAO = {
 }
 
 
-class RelacoesGIS(RevisaoSequencialGIS,DuplicatasConexoesUI):
+class RelacoesGIS(RevisaoSequencialGIS,DuplicatasConexoesUI,MarcacaoConexoesGIS):
     def iniciar_tabela_conexoes(self, layout):
         self.conexoes_b, secao = expansivel(layout,'Conexões e continuidade da rede')
         self.filtro_conexoes = QComboBox()
         secao.addWidget(self.filtro_conexoes)
         self.conexoes_lista = TabelaRelacoes()
         self.conexoes_lista.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        self.conexoes_lista.colunas(('Considerar / nome','Categoria','Interpretação','Acompanhamento','Pontos','Revisão'))
+        self.conexoes_lista.colunas(('Aplicar na hipótese','Nome / ID da conexão','Categoria','Interpretação',
+                                    'Acompanhamento','Pontos de conexão','Revisão','Situação na execução'))
+        self.conexoes_lista.horizontalHeader().setSortIndicator(1,Qt.AscendingOrder)
+        self.conexoes_lista.setColumnWidth(1,200)
         self.conexoes_lista.setMaximumHeight(200)
         self.conexoes_lista.itemChanged.connect(self.alterou_participacao)
-        self.conexoes_lista.currentCellChanged.connect(lambda *_:self.detalhar_conexao())
+        self.conexoes_lista.currentCellChanged.connect(self._focar_conexao)
         self.conexoes_lista.horizontalHeader().sortIndicatorChanged.connect(lambda *_:self.filtrar_conexoes())
         secao.addWidget(self.conexoes_lista)
         navegar_registros(self.conexoes_lista,self._navegar_conexao,self._menu_conexao,self.central.mapa.limpar)
         faixa = QHBoxLayout()
         secao.addLayout(faixa)
         self._pagina_conexoes = 0
+        self._foco_conexao = None
+        self._evidencia_conexoes = ConferenciaConexoes(None)
         self._candidatas_tabela = {}
         self.pagina_conexoes_info = aviso()
         self.conexoes_ant = botao(faixa,'‹ Anterior',lambda:self.filtrar_conexoes(-1))
@@ -57,11 +64,15 @@ class RelacoesGIS(RevisaoSequencialGIS,DuplicatasConexoesUI):
         self.filtro_conexoes.currentIndexChanged.connect(lambda *_:self.filtrar_conexoes(0))
         self.conexao_info = aviso()
         secao.addWidget(self.conexao_info)
-        botao(secao,'Revisar conexão selecionada…',self.revisar_conexao_tabela)
+        self.revisar_conexao_b = botao(secao,'Revisar conexão selecionada…',self.revisar_conexao_tabela)
+        self.montar_marcacao_conexoes(secao)
         botao(secao,'Verificar conexões repetidas…',self.verificar_conexoes_repetidas)
         self.montar_revisao_sequencial(secao)
-        secao.addWidget(aviso('Uma conexão direta declara uma ligação. Uma tubulação de interligação cria um Pipe complementar.'))
-        self.adicionar_conexao_b = botao(secao,'Adicionar conexão entre tubulações…',lambda:self.editar('CONEXAO'))
+        secao.addWidget(aviso('Use uma conexão direta para declarar uma ligação entre Pipes existentes. '
+                             'Crie uma tubulação de interligação para acrescentar um traçado físico complementar.'))
+        self.adicionar_conexao_b = botao(secao,'Nova conexão pelo mapa',lambda:self.editar('CONEXAO',iniciar_mapa=True))
+        self.adicionar_conexao_b.setObjectName('Principal')
+        botao(secao,'Adicionar conexão entre tubulações…',lambda:self.editar('CONEXAO'))
         botao(secao,'Criar tubulação de interligação…',self.abrir_editor_proposta)
 
     def _categoria_conexao(self, r):
@@ -75,9 +86,9 @@ class RelacoesGIS(RevisaoSequencialGIS,DuplicatasConexoesUI):
     def preencher_conexoes(self, relacoes, marcados):
         tabela = self.conexoes_lista
         relacoes={u:self.registros.get(u,r) if r['tipo']=='CONEXAO' else r for u,r in relacoes.items()}
-        atual = tabela.currentItem()
-        selecionada = atual.data(Qt.UserRole) if atual else None
+        selecionadas = {i.data(Qt.UserRole) for i in tabela.selectionModel().selectedRows()}
         filtro = self.filtro_conexoes.currentData()
+        evidencia = self._conferencia_conexoes()
         self._candidatas_tabela = {r['uid']:r for r in (self.dados or {}).get('diagnosticos',())
                                    if r['tipo'] in CANDIDATAS}
         linhas = []
@@ -106,18 +117,26 @@ class RelacoesGIS(RevisaoSequencialGIS,DuplicatasConexoesUI):
             if r.get('excluido'):titulo += ' · excluída'
             if r.get('substituida_por'):titulo += ' · substituída'
             interpretacao = pg.DECISOES.get(r.get('decisao'),'Candidata' if not relacao else '—')
-            item = tabela.inserir((titulo,TIPOS_CONEXAO[categoria],interpretacao,
+            estado = evidencia.estado(r)[0] if relacao else None
+            item = tabela.inserir(('',titulo,TIPOS_CONEXAO[categoria],interpretacao,
                     ACOMPANHAMENTO.get(r.get('acompanhamento'),'Pendente'),len(r.get('portas',())),
-                    r.get('rev','')[:8]),uid)
+                    r.get('rev','')[:8],ESTADOS_EXECUCAO.get(estado,'Candidata')),uid)
             item.setData(Qt.UserRole+1,categoria)
+            item.setToolTip('Aplica a interpretação registrada na hipótese. Sem conexão mantém o veredito de separação.')
             if relacao:
                 item.setCheckState(Qt.Checked if uid in marcados else Qt.Unchecked)
-                if r.get('excluido') or not r.get('habilitado',True):
+                if self._motivo_participacao(self._relacao_por_id(uid) or r):
                     item.setFlags(item.flags() & ~Qt.ItemIsUserCheckable)
             else:
                 item.setFlags(item.flags() & ~Qt.ItemIsUserCheckable)
-            if selecionada==uid:tabela.setCurrentItem(item)
         tabela.setSortingEnabled(True)
+        if selecionadas:
+            selecao=QItemSelection()
+            modelo=tabela.model()
+            for i in range(tabela.count()):
+                if tabela.item(i).data(Qt.UserRole) in selecionadas:
+                    selecao.select(modelo.index(i,0),modelo.index(i,tabela.columnCount()-1))
+            tabela.selectionModel().select(selecao,QItemSelectionModel.ClearAndSelect)
         tabela.blockSignals(False)
         self.filtro_conexoes.blockSignals(True)
         self.filtro_conexoes.clear()
@@ -127,16 +146,24 @@ class RelacoesGIS(RevisaoSequencialGIS,DuplicatasConexoesUI):
         self.filtro_conexoes.setCurrentIndex(max(0,self.filtro_conexoes.findData(filtro)))
         self.filtro_conexoes.blockSignals(False)
         self.filtrar_conexoes()
-        self.detalhar_conexao()
+
+    def _conferencia_conexoes(self):
+        if self._evidencia_conexoes.execucao is not self.dados:
+            self._evidencia_conexoes = ConferenciaConexoes(self.dados)
+        return self._evidencia_conexoes
+
+    def _linhas_filtradas_conexoes(self):
+        tabela=self.conexoes_lista
+        filtro=self.filtro_conexoes.currentData()
+        return [i for i in range(tabela.count()) if not filtro or tabela.item(i).data(Qt.UserRole+1)==filtro]
 
     def filtrar_conexoes(self, delta=None):
         tabela = self.conexoes_lista
-        filtro = self.filtro_conexoes.currentData()
-        linhas = [i for i in range(tabela.count()) if not filtro or tabela.item(i).data(Qt.UserRole+1)==filtro]
+        linhas = self._linhas_filtradas_conexoes()
         if delta==0:self._pagina_conexoes=0
         elif delta in (-1,1):self._pagina_conexoes+=delta
-        atual = tabela.currentRow()
-        if delta is None and atual in linhas:self._pagina_conexoes=linhas.index(atual)//100
+        foco = next((i for i in linhas if tabela.item(i).data(Qt.UserRole)==self._foco_conexao),None)
+        if delta in (None,0) and foco is not None:self._pagina_conexoes=linhas.index(foco)//100
         ultima = max(0,(len(linhas)-1)//100)
         self._pagina_conexoes = min(ultima,max(0,self._pagina_conexoes))
         inicio = self._pagina_conexoes*100
@@ -145,8 +172,34 @@ class RelacoesGIS(RevisaoSequencialGIS,DuplicatasConexoesUI):
         self.pagina_conexoes_info.setText(f'{self._pagina_conexoes+1}/{ultima+1} · {len(linhas)} conexões')
         self.conexoes_ant.setEnabled(self._pagina_conexoes>0)
         self.conexoes_seg.setEnabled(self._pagina_conexoes<ultima)
-        if atual not in visiveis:
-            tabela.setCurrentCell(min(visiveis) if visiveis else -1,0)
+        bloqueada=tabela.blockSignals(True)
+        if foco in visiveis:
+            tabela.setCurrentCell(foco,1,QItemSelectionModel.NoUpdate)
+        elif tabela.currentRow() not in visiveis:
+            tabela.selectionModel().setCurrentIndex(QModelIndex(),QItemSelectionModel.NoUpdate)
+        tabela.blockSignals(bloqueada)
+        self.detalhar_conexao()
+
+    def _focar_conexao(self,linha,*_):
+        if (item:=self.conexoes_lista.item(linha)):
+            self._foco_conexao=item.data(Qt.UserRole)
+        self.detalhar_conexao()
+
+    def localizar_conexao(self,uid):
+        tabela=self.conexoes_lista
+        linha=next((i for i in range(tabela.count()) if tabela.item(i).data(Qt.UserRole)==uid),None)
+        if linha is None:
+            self.status.setText('A relação não está disponível nesta tabela. Confira a revisão ou o cadastro.')
+            return None
+        self.conexoes_b.setChecked(True)
+        self._foco_conexao=uid
+        if linha not in self._linhas_filtradas_conexoes():
+            self.filtro_conexoes.setCurrentIndex(0)
+        self.filtrar_conexoes()
+        tabela.setCurrentCell(linha,1,QItemSelectionModel.ClearAndSelect|QItemSelectionModel.Rows)
+        tabela.scrollToItem(tabela.item(linha,1),QAbstractItemView.PositionAtCenter)
+        self.ensureWidgetVisible(tabela)
+        return self._conexao_da_linha(linha)
 
     def _conexao_da_linha(self, linha):
         item = self.conexoes_lista.item(linha)
@@ -163,9 +216,13 @@ class RelacoesGIS(RevisaoSequencialGIS,DuplicatasConexoesUI):
     def detalhar_conexao(self):
         r = self._conexao_da_linha(self.conexoes_lista.currentRow())
         self.conexao_info.setText(self._texto_conexao(r) if r else '')
+        self.revisar_conexao_b.setText('Registrar decisão para esta candidata…' if r and 'uuid' not in r
+                                      else 'Revisar conexão selecionada…')
+        self.revisar_conexao_b.setEnabled(bool(r))
 
     def _texto_conexao(self,r):
-        textos = [TIPOS_CONEXAO.get(self._categoria_conexao(r),'Conexão')]
+        textos = [f"{r.get('nome') or (r.get('uuid') or r['uid'])[:10]} · "
+                  +TIPOS_CONEXAO.get(self._categoria_conexao(r),'Conexão')]
         for uid,pos in r.get('portas',()):
             t = getattr(self,'tubos',{}).get(uid,{})
             identificador=t.get('id')
@@ -174,14 +231,57 @@ class RelacoesGIS(RevisaoSequencialGIS,DuplicatasConexoesUI):
         dist = r.get('distancia_m')
         if dist is not None:textos.append(f'Distância geométrica {dist:.3f} m')
         if r.get('motivo'):textos.append(r['motivo'])
-        rel=r if r.get('tipo')=='CONEXAO' else self._veredito_atual(r)
+        rel=r if r.get('uuid') else self._veredito_atual(r)
         if rel:
-            textos.append(f"{pg.DECISOES.get(rel.get('decisao'),'—')} · "
-                          f"{ACOMPANHAMENTO.get(rel.get('acompanhamento'),'Pendente')} · revisão {rel['rev'][:8]}")
-            textos.append('Marcada no rascunho' if rel['uuid'] in self._selecionados() else 'Fora do rascunho')
-        h = self._hip_ativa
-        textos.append(f"Hipótese em edição · {h['nome']} · {h['rev'][:8]}" if h else 'Hipótese temporária em edição')
+            textos.extend(self._texto_aplicacao(rel))
+        else:
+            textos.append('Candidata da execução · registre uma interpretação para considerá-la na hipótese.')
         return '\n'.join(textos)
+
+    def _texto_aplicacao(self, r):
+        uid=r['uuid']
+        texto=[f"Cadastro · revisão salva {r['rev'][:8]} · {pg.DECISOES.get(r.get('decisao'),'Tubulação complementar')} · "
+               f"{ACOMPANHAMENTO.get(r.get('acompanhamento'),'Pendente')}"]
+        marcadas=set(self._selecionados())
+        rascunho=uid in marcadas
+        rev_rascunho=(self._relacao_por_id(uid) or r)['rev'] if rascunho else None
+        texto.append(f'Rascunho · incluída, revisão {rev_rascunho[:8]}' if rascunho else
+                     'Rascunho · fora da hipótese em edição')
+        h=self._hip_ativa
+        if h:
+            fixa=h.get('vinculos',{}).get(uid)
+            texto.append(f"Hipótese salva · {h['nome']} · {h['rev'][:8]} · "+
+                         (f'inclui revisão {fixa[:8]}' if fixa else 'fora desta revisão'))
+        else:
+            texto.append('Hipótese em edição · temporária')
+        evidencia=self._conferencia_conexoes()
+        foto=evidencia.execucao
+        codigo,historico=evidencia.estado(r)
+        calculada=evidencia.participantes.get(uid)
+        if foto:
+            h_foto=(foto.get('hipotese') or {}).get('rev')
+            texto.append(f"Execução aberta · {foto['nome']} · {foto['uuid'][:8]} · "+
+                         (f'hipótese {h_foto[:8]}' if h_foto else 'temporária'))
+        situacao=ESTADOS_EXECUCAO[codigo]
+        if calculada:
+            situacao+=f" · revisão {calculada['rev'][:8]}"
+            if codigo=='REVISAO_ANTERIOR':situacao+=' · resultado dessa revisão: '+ESTADOS_EXECUCAO[historico]
+            if historico=='INCOMPATIVEL' and calculada.get('decisao')=='SEPARADA':
+                situacao+=' · há portas no mesmo nó por outra regra'
+        texto.append(situacao)
+        mudou_execucao=foto and marcadas!=evidencia.participantes.keys()
+        if (calculada or {}).get('rev')!=rev_rascunho or mudou_execucao or h and foto and h['rev']!=h_foto:
+            texto.append('Nova execução necessária para conferir o rascunho atual.')
+        if calculada and historico in ('APLICADA','SEPARADA','INCOMPATIVEL'):
+            nos=[n[:8] for n in evidencia.nos(calculada) if n]
+            componentes=evidencia.componentes(calculada)
+            if nos:texto.append('Nós das portas na execução · '+', '.join(nos))
+            if componentes:texto.append('Componentes resultantes · '+', '.join(u[:8] for u in componentes))
+            efeito=foto.get('unioes_por_conexao',{}).get(uid)
+            if efeito is not None:
+                texto.append(f'Uniões de componentes ao aplicar a relação · {efeito}' if efeito else
+                             'Os Pipes já pertenciam ao mesmo componente quando a relação foi aplicada.')
+        return texto
 
     def _menu_conexao(self,indice):
         r = self._conexao_da_linha(indice.row())
@@ -193,7 +293,7 @@ class RelacoesGIS(RevisaoSequencialGIS,DuplicatasConexoesUI):
             return acoes
         motivo = self._motivo_edicao(None) or ('' if r.get('portas') else 'Pontos de ligação indisponíveis.')
         return [
-            ('Conferir conexão…',lambda:self.conferir_conexao(r),motivo),
+            ('Registrar decisão para esta candidata…',lambda:self.conferir_conexao(r),motivo),
             *((rotulo+'…',lambda d=d,i=i:self.conferir_conexao(r,(d,i)),motivo) for rotulo,d,i in VEREDITOS),
             ('Editar pontos de ligação…',lambda:self.revisar_conexao(r=r),motivo),
             ('Aproximar e destacar',lambda:self._navegar_conexao(indice,True)),
@@ -287,7 +387,7 @@ class RelacoesGIS(RevisaoSequencialGIS,DuplicatasConexoesUI):
         else:
             self.editar(r['tipo'],r,candidato=self._candidato_da_relacao(r))
 
-    def abrir_editor_proposta(self,_checked=False,*,anterior=None):
+    def abrir_editor_proposta(self,_checked=False,*,anterior=None,portas=None):
         if motivo := self._motivo_edicao(anterior):
             self.status.setText(motivo)
             return
@@ -295,6 +395,9 @@ class RelacoesGIS(RevisaoSequencialGIS,DuplicatasConexoesUI):
         def pronto(inventario):
             tubos,_,crs,indices = inventario
             dlg = EditorProposta(self,tubos,crs,indices[0],anterior)
+            if portas:
+                dlg.portas=list(portas)
+                dlg.atualizar()
             self._editor=dlg
             def terminou(_):
                 self._editor=None
@@ -433,15 +536,7 @@ class RelacoesGIS(RevisaoSequencialGIS,DuplicatasConexoesUI):
             ant=anterior or {}
             novo=pg.salvar_revisao(self._base_complementos(True),self.uid_projeto,'CONEXAO',dados,
                                   ant.get('uuid'),ant.get('rev'))
-            try:
-                self._atualizar_rascunho_relacao(novo,incluir=incluir)
-                self.guardar_rascunho()
-            except (ValueError,OSError,RuntimeError,sqlite3.Error) as erro:
-                raise ValueError(f"Revisão {novo['rev'][:8]} persistida. A atualização do rascunho requer atenção. {erro}") from erro
-            incluido=novo['uuid'] in self._selecionados()
-            self.status.setText(f"{pg.DECISOES[decisao]} · {ACOMPANHAMENTO[novo['acompanhamento']]} · "
-                f"revisão {novo['rev'][:8]}"+(' · incluída no rascunho. Reexecute para aplicar.' if incluido else
-                ' · fora da hipótese em edição.'))
+            self.finalizar_decisao_conexao(novo,incluir=incluir)
             return True
         return self._com_erro(salvar)
 
@@ -457,7 +552,8 @@ class RelacoesGIS(RevisaoSequencialGIS,DuplicatasConexoesUI):
         if ok:
             def salvar():
                 novo=self._salvar(r['tipo'],dict(r,acompanhamento=estados[rotulos.index(rotulo)]),r)
-                self._atualizar_rascunho_relacao(novo)
+                if novo['tipo']=='ORIGEM':self._atualizar_rascunho_relacao(novo)
+                else:self.finalizar_decisao_conexao(novo)
             self._com_erro(salvar)
 
     def _atualizar_rascunho_relacao(self,novo,*,incluir=None):
@@ -470,3 +566,38 @@ class RelacoesGIS(RevisaoSequencialGIS,DuplicatasConexoesUI):
         self._resultado_historico=False
         self.atualizar_complementos(escolhidos=marcados)
         if self.dados:self.mudar_resultados(preservar=True)
+
+    def _resumo_decisao(self,r):
+        nome=r.get('nome') or r['uuid'][:10]
+        return nome+'\n'+'\n'.join(self._texto_aplicacao(r)[:7])
+
+    def finalizar_decisao_conexao(self,novo,*,incluir=None):
+        self._atualizar_rascunho_relacao(novo,incluir=incluir)
+        self.localizar_conexao(novo['uuid'])
+        try:
+            self.guardar_rascunho()
+            self._indicar_rascunho()
+        except (ValueError,OSError,RuntimeError,sqlite3.Error) as erro:
+            self.status.setText(self._resumo_decisao(novo)+'\nAlterações em edição. Falha ao preservar rascunho. '+str(erro))
+            return
+        self.status.setText(self._resumo_decisao(novo))
+
+    def _rotulo_relacao_mapa(self,r,nome=None):
+        portas=' ↔ '.join(f'{self._rotulo_tubo(u)} @ {p:.3%}' for u,p in r.get('portas',()))
+        uid=r.get('uuid') or r.get('uid','')
+        titulo=nome or r.get('nome') or TIPOS_CONEXAO.get(self._categoria_conexao(r),'Conexão')
+        return f'{titulo} · {uid[:10]}'+(f' · {portas}' if portas else '')
+
+    def abrir_conexao_da_candidata(self,r,revisar=False):
+        relacoes=self._por_candidata.get(r['uid'],())
+        if len(relacoes)>1:
+            opcoes={self._rotulo_relacao_mapa(x):x for x in relacoes}
+            nome,ok=QInputDialog.getItem(self,'Escolher interpretação','Há várias relações para esta candidata.',
+                                         list(opcoes),0,False)
+            if not ok:return
+            return self.abrir_registro_mapa(opcoes[nome],revisar)
+        if relacoes:
+            return self.abrir_registro_mapa(relacoes[0],revisar)
+        if self.localizar_conexao('candidata:'+r['uid']):
+            self.destacar(registros=[r])
+            if revisar:self.conferir_conexao(r)

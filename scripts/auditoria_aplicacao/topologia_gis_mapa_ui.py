@@ -8,7 +8,7 @@ from .complementos_gis_ui import _nome
 from .investigacao_gis import geometria
 from .mapa_topologia_gis import (
     FerramentaMapa, IndiceSelecao, _ponto, _transformar, escolher,
-    fracao_clicada, geometria_referencia, pontos_portas,
+    clique_metricas, fracao_clicada, geometria_referencia, pontos_portas,
 )
 
 
@@ -140,13 +140,7 @@ class MapaGIS:
         if texto:self.status.setText(texto)
 
     def _clique_metricas(self,p,crs):
-        canvas=self.app.iface.mapCanvas()
-        origem=canvas.mapSettings().destinationCrs()
-        g=_transformar(QgsGeometry.fromPointXY(p),origem,crs)
-        raio=8*canvas.mapUnitsPerPixel()
-        medidas=[_transformar(_ponto((p.x()+raio,p.y())),origem,crs),
-                 _transformar(_ponto((p.x(),p.y()+raio)),origem,crs)]
-        return g,max(g.distance(o) for o in medidas)
+        return clique_metricas(self.app.iface.mapCanvas(),p,crs)
 
     def _destacar_tubos_editor(self,dlg,crs):
         if self.central.ocupado():return
@@ -161,15 +155,18 @@ class MapaGIS:
             itens.append(('vinculo',QgsGeometry.fromPolylineXY([QgsPointXY(*xy) for xy in pontos])))
         if geoms:
             itens.insert(0,('tubo',QgsGeometry.collectGeometry(geoms)))
-        self.central.mapa.destacar_investigacao(itens,crs)
+        self.central.mapa.destacar_investigacao(itens,crs,rotulos=[
+            (dlg.rotulo_ponto(i),xy) for i,xy in enumerate(pontos)] if dlg.tipo=='CONEXAO' else ())
 
     def _destacar_tubo_editor(self,dlg,uid,crs,aproximar):
         t=dlg.tubos.get(uid,{})
         g=t.get('geom') or geometria(t.get('wkb'))
-        if not self.central.mapa.destacar_investigacao([('tubo',g)],crs,aproximar,toda_extensao=True):
+        pontos=pontos_portas([(u,f) for u,f in dlg.portas if u==uid],dlg.tubos)
+        itens=[('tubo',g),*(('evento',_ponto(xy)) for xy in pontos)]
+        if not self.central.mapa.destacar_investigacao(itens,crs,aproximar,toda_extensao=True):
             dlg.info.setText('Geometria indisponível para a tubulação escolhida.')
 
-    def selecionar_no_editor(self,dlg,wkt,origem=False):
+    def selecionar_no_editor(self,dlg,wkt,origem=False,*,mover=None):
         if self.central.ocupado():
             dlg.info.setText('Aguarde a conclusão da atividade antes de selecionar no mapa.')
             return
@@ -218,12 +215,23 @@ class MapaGIS:
                 dlg.equipamento.setCurrentIndex(dlg.equipamento.findData(uid))
                 sair(True)
             else:
-                dlg.adicionar_mapa(uid,fracao_clicada(linha,g,tol))
-                self._mensagem_captura(f'{len(dlg.portas)} ponto(s). Clique para adicionar. Botão direito: concluir. Esc: cancelar.')
+                fracao=fracao_clicada(linha,g,tol*.375)
+                i=mover if mover is not None else len(dlg.portas)
+                ok=(dlg.substituir_mapa(i,uid,fracao) if mover is not None else dlg.adicionar_mapa(uid,fracao))
+                if not ok:
+                    self._mensagem_captura('Este ponto já foi escolhido. Selecione outra posição. Esc cancela.')
+                    return
+                if mover is not None:sair(True);return
+                t=dlg.tubos[uid]
+                xy=pontos_portas([(uid,fracao)],dlg.tubos)[0]
+                self._mensagem_captura(f"{dlg.rotulo_ponto(i)} · {_nome(t)} · {fracao:.4%} · "
+                                       f"{xy[0]:.3f}, {xy[1]:.3f}. Clique para adicionar. Botão direito conclui.")
         if self.iniciar_ferramenta(clique,mostrar,cancelar):
             dlg.hide()
-            self._mensagem_captura('Clique nas tubulações para adicioná-las. Botão direito: concluir. Esc: cancelar.'
-                                   if not origem else 'Selecione a origem no mapa. Esc: cancelar.')
+            texto=('Selecione a origem no mapa. Esc cancela.' if origem else
+                   f'Clique na nova posição do ponto {dlg.rotulo_ponto(mover)}. Esc cancela.' if mover is not None else
+                   'Clique na posição dos pontos nas tubulações. Botão direito abre a ficha. Esc cancela.')
+            self._mensagem_captura(texto)
         else:
             mostrar()
             dlg.info.setText('Não foi possível iniciar a seleção no mapa.')
@@ -248,7 +256,7 @@ class MapaGIS:
             opcoes=self.mapa_gis.consultar(pt,camada.crs(),tol)
             if revisar:
                 opcoes=[o for o in opcoes if o[1].get('tipo') in ('PIPE','CONEXAO','CONEXAO_T','CRUZAMENTO','EXTREMIDADES_PROXIMAS')]
-            escolha=escolher(self,opcoes,lambda r:r[0])
+            escolha=escolher(self,opcoes,lambda r:self._rotulo_relacao_mapa(r[1],r[0]))
             if not escolha:return
             sair(True)
             QTimer.singleShot(0,lambda:self.abrir_registro_mapa(escolha[1],revisar))
@@ -257,20 +265,30 @@ class MapaGIS:
                                    else 'Selecione um elemento visível no mapa. Esc cancela.')
 
     def abrir_registro_mapa(self,r,revisar=False):
-        if r.get('tipo') in ('ORIGEM','CONEXAO','PIPE'):
-            origem=r['tipo']=='ORIGEM'
-            secao=self.orig_b if origem else self.conexoes_b
-            tabela=self.participantes if origem else self.conexoes_lista
-            secao.setChecked(True)
-            if not origem:self.filtro_conexoes.setCurrentIndex(0)
+        from .topologia_gis_relacoes_ui import CANDIDATAS
+        if r.get('tipo') in CANDIDATAS:
+            return self.abrir_conexao_da_candidata(r,revisar)
+        if r.get('tipo') in ('CONEXAO','PIPE'):
+            atual=self.registros.get(r['uuid'],r)
+            if atual.get('excluido') or atual.get('substituida_por'):
+                self.mostrar_excluidos.setChecked(True)
+            encontrado=self.localizar_conexao(r['uuid'])
+            if encontrado:
+                self.destacar_relacao(r=r)
+                if r['rev']!=encontrado['rev']:
+                    self.conexao_info.setText(self.conexao_info.text()+
+                        f"\nO ponto clicado representa a revisão {r['rev'][:8]}.")
+                if revisar:self._editar_relacao(encontrado)
+            return
+        if r.get('tipo')=='ORIGEM':
+            tabela=self.participantes
+            self.orig_b.setChecked(True)
             for i in range(tabela.count()):
                 if tabela.item(i).data(Qt.UserRole)==r['uuid']:
                     tabela.setCurrentCell(i,0)
-                    if not origem:self.filtrar_conexoes()
                     self.ensureWidgetVisible(tabela)
                     break
-            if origem:self.detalhar_relacao(r)
-            else:self.detalhar_conexao()
+            self.detalhar_relacao(r)
             self.destacar_relacao(r=r)
             if revisar:
                 self._editar_relacao(r)

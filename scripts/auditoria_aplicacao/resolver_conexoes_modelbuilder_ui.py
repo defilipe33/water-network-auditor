@@ -14,7 +14,7 @@ from . import resolver_conexoes_modelbuilder as motor
 from . import simulador_conexoes_modelbuilder as simulador
 from .executar_grafo_gis import executar
 from .investigacao_gis import geometria
-from .mapa_topologia_gis import IndiceSelecao,_transformar,escolher,fracao_clicada
+from .mapa_topologia_gis import IndiceSelecao,clique_metricas,_transformar,escolher,fracao_clicada
 from .modelo_gis import revisoes
 from .modelo_gis_ui import aviso,botao,formulario
 from .tabelas_topologia_gis import ACOMPANHAMENTO,TabelaGIS
@@ -269,7 +269,6 @@ class ResolverConexoes(QDialog):
             if sip.isdeleted(self):return
             self.indice=indice
             canvas=self.pagina.app.iface.mapCanvas()
-            crs=canvas.mapSettings().destinationCrs()
             self._capturando=True
             self.hide()
             self.pagina._mensagem_captura('Clique no Pipe e na posição desejados. Esc cancela.')
@@ -279,13 +278,12 @@ class ResolverConexoes(QDialog):
                     self.show()
                     self.raise_()
             def clique(pt,sair):
-                g=_transformar(QgsGeometry.fromPointXY(pt),crs,self.pagina.crs_foto)
-                tol=self.analise['tolerancia']
-                candidatos=indice.consultar(g,max(tol,0.01))
+                g,tol=clique_metricas(canvas,pt,self.pagina.crs_foto)
+                candidatos=indice.consultar(g,tol)
                 alvo=escolher(self,candidatos,lambda x:nome(x[2]))
                 if alvo:
                     _,u,_,linha_alvo=alvo
-                    f=fracao_clicada(linha_alvo,g,tol)
+                    f=fracao_clicada(linha_alvo,g,tol*.375)
                     portas[i]=(u,f)
                     self.edicoes[r['uuid']]=portas
                     self._invalidar()

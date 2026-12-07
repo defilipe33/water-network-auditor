@@ -21,10 +21,25 @@ def _diagnostico(tipo, tubos, **dados):
                 tubos=sorted(tubos), situacao='A_REVISAR', **dados)
 
 
+def _componentes_antes_das_relacoes(topologia, cancelar):
+    componentes = Uniao()
+    tubos_por_no = {}
+    for porta in topologia.pais:
+        verificar_cancelamento(cancelar)
+        tubo = porta[0]
+        if tubo != 'J':
+            no = topologia.raiz(porta)
+            componentes.unir(tubo, tubos_por_no.setdefault(no, tubo))
+    return componentes
+
+
 def _aplicar_conexoes(topologia, candidatos, conexoes, tubos, cancelar):
     indice = {c['uid']:c for c in candidatos}
     pendencias = []
     resolucoes = {}
+    efeito = {}
+    componentes = (_componentes_antes_das_relacoes(topologia, cancelar)
+                   if any(r.get('decisao', 'CONFIRMADA') == 'CONFIRMADA' for r in conexoes) else None)
     for regra in conexoes:
         verificar_cancelamento(cancelar)
         portas = [tuple(p) for p in regra['portas']]
@@ -41,9 +56,11 @@ def _aplicar_conexoes(topologia, candidatos, conexoes, tubos, cancelar):
         if candidato:
             candidato.update(situacao=decisao, revisao=regra['rev'])
         if decisao == 'CONFIRMADA':
+            efeito[regra['uuid']] = len({componentes.raiz(u) for u, _ in portas}) - 1
             for porta in portas[1:]:
                 origem='RELACAO_EXPLICITA' if regra.get('tipo')=='CONEXAO' else 'VINCULO_COMPLEMENTAR'
                 topologia.unir(portas[0], porta, origem, regra['uuid'])
+                componentes.unir(portas[0][0], porta[0])
             ids={p[0] for p in portas}
             setores={str(tubos[u]['setor_operacional']).strip() for u in ids
                      if tubos[u].get('setor_operacional') is not None}
@@ -53,7 +70,7 @@ def _aplicar_conexoes(topologia, candidatos, conexoes, tubos, cancelar):
                     setores_declarados=sorted(setores),
                     motivo='Conexão declarada na hipótese entre setores operacionais cadastrados distintos. '
                            'Verifique os controles de fronteira e as condições de operação.'))
-    return pendencias, resolucoes
+    return pendencias, resolucoes, efeito
 
 
 def _comprimentos(tubos, limite):
@@ -72,7 +89,7 @@ def _comprimentos(tubos, limite):
 
 def concluir(tubos, linhas, topologia, candidatos, conexoes, origens, limite, cancelar):
     inventario = {t['uid']:t for t in tubos}
-    diagn, resolucoes = _aplicar_conexoes(topologia, candidatos, conexoes, inventario, cancelar)
+    diagn, resolucoes, efeito = _aplicar_conexoes(topologia, candidatos, conexoes, inventario, cancelar)
     origens_validas = {}
     for origem in origens:
         verificar_cancelamento(cancelar)
@@ -147,7 +164,7 @@ def concluir(tubos, linhas, topologia, candidatos, conexoes, origens, limite, ca
                                            criterio=f'Diâmetro ≥ {limite:g} mm ou classificação cadastrada como adução.'))
     return dict(tubos=tubos, nos=list(nos.values()), arestas=arestas, componentes=grupos_resultado,
                 diagnosticos=candidatos+diagn, origens_validas=sorted(origens_validas),
-                resolucoes_conexoes=resolucoes,
+                resolucoes_conexoes=resolucoes, unioes_por_conexao=efeito,
                 ramos=sorted(u for u,n in Counter(v for a in arestas for v in (a['a'],a['b'])).items() if n>=3))
 
 
